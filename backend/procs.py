@@ -3,14 +3,20 @@
 Headless Edge can hang on graceful close. Cleanup is scoped to a unique run
 token embedded in the browser launch user-data-dir / env so unrelated Edge or
 Playwright sessions are never killed.
+
+Playwright's sync API is greenlet- and thread-affine, so every teardown call
+here runs on the thread that started the session. The browser is force-killed
+first so those calls fail fast instead of hanging.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
-import threading
 from typing import Sequence
+
+log = logging.getLogger("zoom_sync")
 
 _CREATE_NO_WINDOW = 0x08000000
 
@@ -84,61 +90,34 @@ def kill_by_command_token(
         pass
 
 
-def stop_playwright(playwright, timeout: float = 10.0) -> None:
-    """Call playwright.stop() on the same logical wait, bounded by timeout.
+def _teardown(label: str, fn) -> None:
+    """Run one Playwright teardown call on the CALLING thread.
 
-    Prefer calling this after browsers are already closed/killed. Uses a daemon
-    thread only as a last-resort timeout gate; the stop call itself may still
-    run in the background if it hangs.
+    Never dispatch these onto a worker thread: the sync API is greenlet-based,
+    so a cross-thread call raises `greenlet.error: Cannot switch to a different
+    thread`. The teardown then silently does nothing and the driver's event loop
+    stays marked as running, which makes the next `sync_playwright().start()` in
+    this process fail with "Playwright Sync API inside the asyncio loop".
     """
-    if playwright is None:
-        return
-    done = threading.Event()
-
-    def _stop():
-        try:
-            playwright.stop()
-        except Exception:
-            pass
-        finally:
-            done.set()
-
-    threading.Thread(target=_stop, daemon=True).start()
-    done.wait(timeout)
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("%s failed during teardown: %s: %s", label, type(exc).__name__, exc)
 
 
-def close_context(context, timeout: float = 5.0) -> None:
-    if context is None:
-        return
-    done = threading.Event()
-
-    def _close():
-        try:
-            context.close()
-        except Exception:
-            pass
-        finally:
-            done.set()
-
-    threading.Thread(target=_close, daemon=True).start()
-    done.wait(timeout)
+def stop_playwright(playwright) -> None:
+    if playwright is not None:
+        _teardown("playwright.stop()", playwright.stop)
 
 
-def close_browser(browser, timeout: float = 5.0) -> None:
-    if browser is None:
-        return
-    done = threading.Event()
+def close_context(context) -> None:
+    if context is not None:
+        _teardown("context.close()", context.close)
 
-    def _close():
-        try:
-            browser.close()
-        except Exception:
-            pass
-        finally:
-            done.set()
 
-    threading.Thread(target=_close, daemon=True).start()
-    done.wait(timeout)
+def close_browser(browser) -> None:
+    if browser is not None:
+        _teardown("browser.close()", browser.close)
 
 
 class BrowserSession:
@@ -192,11 +171,12 @@ class BrowserSession:
         return self
 
     def stop(self) -> None:
-        close_context(self.context, timeout=4.0)
-        close_browser(self.browser, timeout=4.0)
-        # Scoped force-kill for hung Edge/Chrome children from this run only.
+        # Scoped force-kill first: headless Edge can hang on a graceful close,
+        # and with the browser already gone the teardown below fails fast.
         kill_by_command_token(self.run_token, self.process_names, timeout=30.0)
-        stop_playwright(self.playwright, timeout=8.0)
+        close_context(self.context)
+        close_browser(self.browser)
+        stop_playwright(self.playwright)
         self.page = None
         self.context = None
         self.browser = None

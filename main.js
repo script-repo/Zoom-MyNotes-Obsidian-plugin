@@ -183,8 +183,8 @@ var BACKEND_FILES = {
 \r
 Run every 30 minutes (via Task Scheduler / run.ps1). Loads the saved session,\r
 scans Zoom notes, downloads transcripts not already in the index, and records\r
-results. Expired sessions trigger interactive re-login in a separate browser\r
-lifecycle, then a fresh sync session continues.\r
+results. Expired sessions trigger interactive re-login in a separate process,\r
+then a fresh browser phase continues.\r
 \r
 By default Playwright work runs in an isolated child process so hung Edge\r
 teardown cannot pin the lock forever.\r
@@ -194,6 +194,7 @@ Exit codes:\r
   1 hard failure\r
   2 degraded (partial failures / selector issues)\r
   3 skipped (lock held by healthy peer)\r
+  4 internal only: re-login required (never returned by run())\r
 \r
     python sync.py\r
     python sync.py --worker   # internal: browser phase only (no lock)\r
@@ -214,7 +215,6 @@ from pathlib import Path\r
 \r
 import config\r
 import lockfile\r
-import login as login_module\r
 import procs\r
 import security\r
 import zoom_notes\r
@@ -234,6 +234,9 @@ EXIT_OK = 0\r
 EXIT_HARD = 1\r
 EXIT_DEGRADED = 2\r
 EXIT_LOCKED = 3\r
+# Internal only: the browser phase found no usable session. run() handles it by\r
+# launching login.py in its own process, then re-running the browser phase.\r
+EXIT_NEEDS_LOGIN = 4\r
 \r
 \r
 @dataclass\r
@@ -631,36 +634,17 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
     return EXIT_DEGRADED if degraded else EXIT_OK\r
 \r
 \r
-def ensure_authenticated(session: procs.BrowserSession) -> procs.BrowserSession:\r
-    """Ensure session is authenticated. May stop and replace the session."""\r
+def is_authenticated(session: procs.BrowserSession) -> bool:\r
+    """Open the notes list and report whether the saved session still works.\r
+\r
+    Re-authentication deliberately does not happen here. \`sync_playwright()\`\r
+    cannot be started twice in one process, so a fresh login runs as its own\r
+    process once this phase has fully exited (see \`_run_interactive_login\`).\r
+    """\r
     page = session.page\r
     page.goto(config.NOTES_URL, wait_until="domcontentloaded")\r
     page.wait_for_timeout(3000)\r
-    if zoom_notes.is_logged_in(page):\r
-        return session\r
-\r
-    log.warning("Session expired or missing. Launching interactive login...")\r
-    session.stop()\r
-\r
-    if not login_module.interactive_login():\r
-        raise RuntimeError("Interactive login failed or timed out.")\r
-\r
-    run_token = f"zoom-sync-{uuid.uuid4().hex}"\r
-    session = procs.BrowserSession(\r
-        headless=config.HEADLESS,\r
-        run_token=run_token,\r
-        process_names=config.browser_process_names(),\r
-        launch_kwargs=config.launch_kwargs(headless=config.HEADLESS),\r
-        new_context_fn=config.new_context,\r
-        use_saved_state=True,\r
-    )\r
-    session.start()\r
-    page = session.page\r
-    page.goto(config.NOTES_URL, wait_until="domcontentloaded")\r
-    page.wait_for_timeout(3000)\r
-    if not zoom_notes.is_logged_in(page):\r
-        raise RuntimeError("Still not authenticated after interactive login.")\r
-    return session\r
+    return zoom_notes.is_logged_in(page)\r
 \r
 \r
 def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:\r
@@ -711,7 +695,10 @@ def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:\r
             use_saved_state=True,\r
         )\r
         session.start()\r
-        session = ensure_authenticated(session)\r
+        if not is_authenticated(session):\r
+            log.warning("Session expired or missing; interactive login required.")\r
+            code = EXIT_NEEDS_LOGIN\r
+            return code\r
         code = process_notes(session.page, index, lock, stats)\r
 \r
         try:\r
@@ -805,6 +792,61 @@ def _run_isolated_worker(lock: lockfile.LockHandle) -> int:\r
         raise\r
 \r
 \r
+def _run_browser_stage(lock: lockfile.LockHandle) -> int:\r
+    """Run the browser phase, isolated in a child process when configured."""\r
+    if config.WORKER_ISOLATION:\r
+        return _run_isolated_worker(lock)\r
+    return run_browser_phase(lock)\r
+\r
+\r
+def _run_interactive_login(lock: lockfile.LockHandle) -> int:\r
+    """Run login.py as a child process; return its exit code.\r
+\r
+    Must not be called in-process after a browser phase: Playwright's sync API\r
+    can only be started once per process, so the second session would fail with\r
+    "Playwright Sync API inside the asyncio loop".\r
+    """\r
+    cmd = [sys.executable, str(Path(__file__).resolve().parent / "login.py")]\r
+    log.info("Starting interactive login: %s", " ".join(cmd))\r
+    creationflags = 0\r
+    if os.name == "nt":\r
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)\r
+\r
+    env = os.environ.copy()\r
+    env["ZOOM_HEADLESS"] = "0"\r
+\r
+    proc = subprocess.Popen(\r
+        cmd,\r
+        cwd=str(config.BASE_DIR),\r
+        env=env,\r
+        creationflags=creationflags,\r
+    )\r
+    # User-paced: allow the full sign-in window plus browser startup/teardown.\r
+    deadline = time.time() + config.LOGIN_WAIT_SECONDS + 120\r
+    try:\r
+        while True:\r
+            try:\r
+                lock.heartbeat()\r
+            except Exception:\r
+                pass\r
+            rc = proc.poll()\r
+            if rc is not None:\r
+                log.info("Interactive login exited with code %s", rc)\r
+                return int(rc)\r
+            if time.time() >= deadline:\r
+                log.error("Interactive login timed out; killing process tree.")\r
+                procs.kill_process_tree(proc.pid)\r
+                try:\r
+                    proc.wait(timeout=15)\r
+                except Exception:\r
+                    pass\r
+                return EXIT_HARD\r
+            time.sleep(2)\r
+    except Exception:\r
+        procs.kill_process_tree(proc.pid)\r
+        raise\r
+\r
+\r
 def run(*, worker: bool = False) -> int:\r
     setup_logging()\r
     log.info("=== Zoom notes sync starting%s ===", " (worker)" if worker else "")\r
@@ -844,10 +886,18 @@ def run(*, worker: bool = False) -> int:\r
 \r
     code = EXIT_OK\r
     try:\r
-        if config.WORKER_ISOLATION:\r
-            code = _run_isolated_worker(lock)\r
-        else:\r
-            code = run_browser_phase(lock)\r
+        code = _run_browser_stage(lock)\r
+        if code == EXIT_NEEDS_LOGIN:\r
+            log.warning("Session expired or missing. Launching interactive login...")\r
+            rc = _run_interactive_login(lock)\r
+            if rc != 0:\r
+                log.error("Interactive login failed or timed out (exit %s).", rc)\r
+                code = EXIT_HARD\r
+            else:\r
+                code = _run_browser_stage(lock)\r
+                if code == EXIT_NEEDS_LOGIN:\r
+                    log.error("Still not authenticated after interactive login.")\r
+                    code = EXIT_HARD\r
     except Exception as exc:  # noqa: BLE001\r
         log.exception("Sync failed: %s", exc)\r
         code = EXIT_HARD\r
@@ -2579,14 +2629,20 @@ class IndexStore:\r
 Headless Edge can hang on graceful close. Cleanup is scoped to a unique run\r
 token embedded in the browser launch user-data-dir / env so unrelated Edge or\r
 Playwright sessions are never killed.\r
+\r
+Playwright's sync API is greenlet- and thread-affine, so every teardown call\r
+here runs on the thread that started the session. The browser is force-killed\r
+first so those calls fail fast instead of hanging.\r
 """\r
 \r
 from __future__ import annotations\r
 \r
+import logging\r
 import os\r
 import subprocess\r
-import threading\r
 from typing import Sequence\r
+\r
+log = logging.getLogger("zoom_sync")\r
 \r
 _CREATE_NO_WINDOW = 0x08000000\r
 \r
@@ -2660,61 +2716,34 @@ def kill_by_command_token(\r
         pass\r
 \r
 \r
-def stop_playwright(playwright, timeout: float = 10.0) -> None:\r
-    """Call playwright.stop() on the same logical wait, bounded by timeout.\r
+def _teardown(label: str, fn) -> None:\r
+    """Run one Playwright teardown call on the CALLING thread.\r
 \r
-    Prefer calling this after browsers are already closed/killed. Uses a daemon\r
-    thread only as a last-resort timeout gate; the stop call itself may still\r
-    run in the background if it hangs.\r
+    Never dispatch these onto a worker thread: the sync API is greenlet-based,\r
+    so a cross-thread call raises \`greenlet.error: Cannot switch to a different\r
+    thread\`. The teardown then silently does nothing and the driver's event loop\r
+    stays marked as running, which makes the next \`sync_playwright().start()\` in\r
+    this process fail with "Playwright Sync API inside the asyncio loop".\r
     """\r
-    if playwright is None:\r
-        return\r
-    done = threading.Event()\r
-\r
-    def _stop():\r
-        try:\r
-            playwright.stop()\r
-        except Exception:\r
-            pass\r
-        finally:\r
-            done.set()\r
-\r
-    threading.Thread(target=_stop, daemon=True).start()\r
-    done.wait(timeout)\r
+    try:\r
+        fn()\r
+    except Exception as exc:  # noqa: BLE001\r
+        log.debug("%s failed during teardown: %s: %s", label, type(exc).__name__, exc)\r
 \r
 \r
-def close_context(context, timeout: float = 5.0) -> None:\r
-    if context is None:\r
-        return\r
-    done = threading.Event()\r
-\r
-    def _close():\r
-        try:\r
-            context.close()\r
-        except Exception:\r
-            pass\r
-        finally:\r
-            done.set()\r
-\r
-    threading.Thread(target=_close, daemon=True).start()\r
-    done.wait(timeout)\r
+def stop_playwright(playwright) -> None:\r
+    if playwright is not None:\r
+        _teardown("playwright.stop()", playwright.stop)\r
 \r
 \r
-def close_browser(browser, timeout: float = 5.0) -> None:\r
-    if browser is None:\r
-        return\r
-    done = threading.Event()\r
+def close_context(context) -> None:\r
+    if context is not None:\r
+        _teardown("context.close()", context.close)\r
 \r
-    def _close():\r
-        try:\r
-            browser.close()\r
-        except Exception:\r
-            pass\r
-        finally:\r
-            done.set()\r
 \r
-    threading.Thread(target=_close, daemon=True).start()\r
-    done.wait(timeout)\r
+def close_browser(browser) -> None:\r
+    if browser is not None:\r
+        _teardown("browser.close()", browser.close)\r
 \r
 \r
 class BrowserSession:\r
@@ -2768,11 +2797,12 @@ class BrowserSession:\r
         return self\r
 \r
     def stop(self) -> None:\r
-        close_context(self.context, timeout=4.0)\r
-        close_browser(self.browser, timeout=4.0)\r
-        # Scoped force-kill for hung Edge/Chrome children from this run only.\r
+        # Scoped force-kill first: headless Edge can hang on a graceful close,\r
+        # and with the browser already gone the teardown below fails fast.\r
         kill_by_command_token(self.run_token, self.process_names, timeout=30.0)\r
-        stop_playwright(self.playwright, timeout=8.0)\r
+        close_context(self.context)\r
+        close_browser(self.browser)\r
+        stop_playwright(self.playwright)\r
         self.page = None\r
         self.context = None\r
         self.browser = None\r

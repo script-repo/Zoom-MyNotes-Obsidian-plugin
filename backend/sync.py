@@ -2,8 +2,8 @@
 
 Run every 30 minutes (via Task Scheduler / run.ps1). Loads the saved session,
 scans Zoom notes, downloads transcripts not already in the index, and records
-results. Expired sessions trigger interactive re-login in a separate browser
-lifecycle, then a fresh sync session continues.
+results. Expired sessions trigger interactive re-login in a separate process,
+then a fresh browser phase continues.
 
 By default Playwright work runs in an isolated child process so hung Edge
 teardown cannot pin the lock forever.
@@ -13,6 +13,7 @@ Exit codes:
   1 hard failure
   2 degraded (partial failures / selector issues)
   3 skipped (lock held by healthy peer)
+  4 internal only: re-login required (never returned by run())
 
     python sync.py
     python sync.py --worker   # internal: browser phase only (no lock)
@@ -33,7 +34,6 @@ from pathlib import Path
 
 import config
 import lockfile
-import login as login_module
 import procs
 import security
 import zoom_notes
@@ -53,6 +53,9 @@ EXIT_OK = 0
 EXIT_HARD = 1
 EXIT_DEGRADED = 2
 EXIT_LOCKED = 3
+# Internal only: the browser phase found no usable session. run() handles it by
+# launching login.py in its own process, then re-running the browser phase.
+EXIT_NEEDS_LOGIN = 4
 
 
 @dataclass
@@ -450,36 +453,17 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
     return EXIT_DEGRADED if degraded else EXIT_OK
 
 
-def ensure_authenticated(session: procs.BrowserSession) -> procs.BrowserSession:
-    """Ensure session is authenticated. May stop and replace the session."""
+def is_authenticated(session: procs.BrowserSession) -> bool:
+    """Open the notes list and report whether the saved session still works.
+
+    Re-authentication deliberately does not happen here. `sync_playwright()`
+    cannot be started twice in one process, so a fresh login runs as its own
+    process once this phase has fully exited (see `_run_interactive_login`).
+    """
     page = session.page
     page.goto(config.NOTES_URL, wait_until="domcontentloaded")
     page.wait_for_timeout(3000)
-    if zoom_notes.is_logged_in(page):
-        return session
-
-    log.warning("Session expired or missing. Launching interactive login...")
-    session.stop()
-
-    if not login_module.interactive_login():
-        raise RuntimeError("Interactive login failed or timed out.")
-
-    run_token = f"zoom-sync-{uuid.uuid4().hex}"
-    session = procs.BrowserSession(
-        headless=config.HEADLESS,
-        run_token=run_token,
-        process_names=config.browser_process_names(),
-        launch_kwargs=config.launch_kwargs(headless=config.HEADLESS),
-        new_context_fn=config.new_context,
-        use_saved_state=True,
-    )
-    session.start()
-    page = session.page
-    page.goto(config.NOTES_URL, wait_until="domcontentloaded")
-    page.wait_for_timeout(3000)
-    if not zoom_notes.is_logged_in(page):
-        raise RuntimeError("Still not authenticated after interactive login.")
-    return session
+    return zoom_notes.is_logged_in(page)
 
 
 def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:
@@ -530,7 +514,10 @@ def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:
             use_saved_state=True,
         )
         session.start()
-        session = ensure_authenticated(session)
+        if not is_authenticated(session):
+            log.warning("Session expired or missing; interactive login required.")
+            code = EXIT_NEEDS_LOGIN
+            return code
         code = process_notes(session.page, index, lock, stats)
 
         try:
@@ -624,6 +611,61 @@ def _run_isolated_worker(lock: lockfile.LockHandle) -> int:
         raise
 
 
+def _run_browser_stage(lock: lockfile.LockHandle) -> int:
+    """Run the browser phase, isolated in a child process when configured."""
+    if config.WORKER_ISOLATION:
+        return _run_isolated_worker(lock)
+    return run_browser_phase(lock)
+
+
+def _run_interactive_login(lock: lockfile.LockHandle) -> int:
+    """Run login.py as a child process; return its exit code.
+
+    Must not be called in-process after a browser phase: Playwright's sync API
+    can only be started once per process, so the second session would fail with
+    "Playwright Sync API inside the asyncio loop".
+    """
+    cmd = [sys.executable, str(Path(__file__).resolve().parent / "login.py")]
+    log.info("Starting interactive login: %s", " ".join(cmd))
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+
+    env = os.environ.copy()
+    env["ZOOM_HEADLESS"] = "0"
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(config.BASE_DIR),
+        env=env,
+        creationflags=creationflags,
+    )
+    # User-paced: allow the full sign-in window plus browser startup/teardown.
+    deadline = time.time() + config.LOGIN_WAIT_SECONDS + 120
+    try:
+        while True:
+            try:
+                lock.heartbeat()
+            except Exception:
+                pass
+            rc = proc.poll()
+            if rc is not None:
+                log.info("Interactive login exited with code %s", rc)
+                return int(rc)
+            if time.time() >= deadline:
+                log.error("Interactive login timed out; killing process tree.")
+                procs.kill_process_tree(proc.pid)
+                try:
+                    proc.wait(timeout=15)
+                except Exception:
+                    pass
+                return EXIT_HARD
+            time.sleep(2)
+    except Exception:
+        procs.kill_process_tree(proc.pid)
+        raise
+
+
 def run(*, worker: bool = False) -> int:
     setup_logging()
     log.info("=== Zoom notes sync starting%s ===", " (worker)" if worker else "")
@@ -663,10 +705,18 @@ def run(*, worker: bool = False) -> int:
 
     code = EXIT_OK
     try:
-        if config.WORKER_ISOLATION:
-            code = _run_isolated_worker(lock)
-        else:
-            code = run_browser_phase(lock)
+        code = _run_browser_stage(lock)
+        if code == EXIT_NEEDS_LOGIN:
+            log.warning("Session expired or missing. Launching interactive login...")
+            rc = _run_interactive_login(lock)
+            if rc != 0:
+                log.error("Interactive login failed or timed out (exit %s).", rc)
+                code = EXIT_HARD
+            else:
+                code = _run_browser_stage(lock)
+                if code == EXIT_NEEDS_LOGIN:
+                    log.error("Still not authenticated after interactive login.")
+                    code = EXIT_HARD
     except Exception as exc:  # noqa: BLE001
         log.exception("Sync failed: %s", exc)
         code = EXIT_HARD
