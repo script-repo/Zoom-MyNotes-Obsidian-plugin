@@ -25,9 +25,10 @@ STATUS_RETRYABLE = "retryable"
 INDEX_VERSION = 2
 
 # Bumped whenever the saved note layout changes. Downloaded records below this
-# are re-queued once so they are regenerated with the newest layout (e.g. the
-# raw transcript appended at the bottom).
-CONTENT_VERSION = 2
+# are re-queued once so they are regenerated with the newest layout.
+#   2: raw transcript appended at the bottom
+#   3: note saved from Zoom's Export > Markdown; transcript tidied per turn
+CONTENT_VERSION = 3
 
 
 class IndexCorruptError(Exception):
@@ -185,7 +186,7 @@ class IndexStore:
             rec["status"] = STATUS_RETRYABLE
             rec["next_retry"] = ""
             rec["last_outcome"] = "requeued_pre_transcript"
-            rec["last_error"] = "requeued to append raw transcript"
+            rec["last_error"] = "requeued to regenerate in the current note layout"
             self.transcripts[key] = rec
             count += 1
         if count:
@@ -256,7 +257,13 @@ class IndexStore:
             alias_set.update(a for a in aliases if a and a != key)
         if existing_key and note_id != existing_key:
             alias_set.add(note_id)
-        # If we previously knew this under another hash only, keep it.
+        if status == STATUS_DOWNLOADED:
+            # A note that failed under one id (e.g. its h_ metadata id) and now
+            # succeeds under another must not keep a stale record that re-queues it.
+            for alias in list(alias_set):
+                stale = self.transcripts.pop(alias, None) if alias != key else None
+                if stale:
+                    alias_set.update(a for a in stale.get("aliases") or [] if a and a != key)
 
         attempts = int(prev.get("attempts") or 0)
         if status in (STATUS_NO_TRANSCRIPT, STATUS_RETRYABLE, STATUS_MISSING_FILE):
@@ -331,11 +338,28 @@ class IndexStore:
         rec["aliases"] = sorted(aliases)
         self.save()
 
-    def mark_scan(self, **fields: Any) -> None:
+    def mark_scan(self, *, scope: str = "", **fields: Any) -> None:
+        """Record scan progress. scope="" is the My Notes list (original layout);
+        other lists (e.g. "shared:Meeting summaries") keep their own state under
+        scan["sources"][scope] so one list's watermark never stops another's scan.
+        """
         scan = self._data.setdefault("scan", {})
         if not isinstance(scan, dict):
             scan = {}
             self._data["scan"] = scan
+        if scope:
+            sources = scan.setdefault("sources", {})
+            if not isinstance(sources, dict):
+                sources = {}
+                scan["sources"] = sources
+            target = sources.setdefault(scope, {})
+            if not isinstance(target, dict):
+                target = {}
+                sources[scope] = target
+            target.update(fields)
+            target["updated_at"] = _now_iso()
+            self.save()
+            return
         scan.update(fields)
         scan["updated_at"] = _now_iso()
         self.save()
@@ -421,12 +445,18 @@ class IndexStore:
             return []
         return sorted(set(orphans))
 
-    def get_scan(self) -> Dict[str, Any]:
+    def get_scan(self, scope: str = "") -> Dict[str, Any]:
         scan = self._data.get("scan") or {}
-        return scan if isinstance(scan, dict) else {}
+        if not isinstance(scan, dict):
+            return {}
+        if scope:
+            sources = scan.get("sources") or {}
+            sub = sources.get(scope) if isinstance(sources, dict) else None
+            return sub if isinstance(sub, dict) else {}
+        return scan
 
-    def watermark_ids(self) -> List[str]:
-        scan = self.get_scan()
+    def watermark_ids(self, scope: str = "") -> List[str]:
+        scan = self.get_scan(scope)
         ids = scan.get("watermark_ids") or []
         return [str(x) for x in ids] if isinstance(ids, list) else []
 
