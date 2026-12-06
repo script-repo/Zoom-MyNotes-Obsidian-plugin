@@ -41,6 +41,12 @@ jobs:
       - name: Plugin env forwarding
         run: node tests/env.test.mjs
 
+      - name: venv pip self-heal (decision logic, mocked runner)
+        run: node tests/venv-health.test.mjs
+
+      - name: venv pip self-heal (real venvs on this OS)
+        run: node tests/venv-health.integration.test.mjs
+
       - name: Install backend deps
         shell: bash
         run: |

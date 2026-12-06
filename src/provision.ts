@@ -111,6 +111,11 @@ export async function findSystemPython(
   return null;
 }
 
+function isInsideDir(child: string, dir: string): boolean {
+  const rel = path.relative(path.resolve(dir), path.resolve(child));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 function portablePythonBinary(pythonRoot: string): string | null {
   const candidates =
     hostPlatform() === "win32"
@@ -231,17 +236,26 @@ export async function ensurePython(
   backendRoot: string,
   settings: ZoomSyncSettings,
   vaultPath: string,
-  onLog?: (s: string) => void
+  onLog?: (s: string) => void,
+  opts: { skipVenv?: boolean } = {}
 ): Promise<{ python: string; source: "system" | "venv" | "portable" }> {
-  // Existing venv under backend
-  for (const c of venvPythonCandidates(backendRoot)) {
-    if (isFile(c) || pathExists(c)) {
-      return { python: c, source: "venv" };
+  // Existing venv under backend. Skipped when the caller needs a *base*
+  // interpreter (e.g. to rebuild a broken venv).
+  if (!opts.skipVenv) {
+    for (const c of venvPythonCandidates(backendRoot)) {
+      if (isFile(c) || pathExists(c)) {
+        return { python: c, source: "venv" };
+      }
     }
   }
 
-  // Explicit setting
-  if (settings.pythonPath && pathExists(settings.pythonPath)) {
+  // Explicit setting (ignored in skipVenv mode when it points inside the venv,
+  // which is where Deploy stores it).
+  if (
+    settings.pythonPath &&
+    pathExists(settings.pythonPath) &&
+    !(opts.skipVenv && isInsideDir(settings.pythonPath, path.join(backendRoot, ".venv")))
+  ) {
     return { python: settings.pythonPath, source: "system" };
   }
 
