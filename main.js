@@ -293,6 +293,32 @@ _MONTH_ABBR = {
 }
 
 
+_WEEKDAY_ABBR = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+
+
+def _year_for(month: int, day: int, weekday: int, today) -> "date | None":
+    """Zoom shows 'Friday Dec 12' with no year: pick the most recent year in which
+    that date is not in the future and falls on that weekday (meetings are past).
+    Falls back to the most recent non-future year if no weekday matches.
+    """
+    from datetime import date, timedelta
+
+    latest = today + timedelta(days=1)  # time zones: allow "tomorrow"
+    fallback = None
+    for year in range(today.year, today.year - 8, -1):
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            continue  # Feb 29 in a non-leap year
+        if candidate > latest:
+            continue
+        if fallback is None:
+            fallback = candidate
+        if candidate.weekday() == weekday:
+            return candidate
+    return fallback
+
+
 def _parse_meeting_date(
     note: zoom_notes.NoteRef, *, today: datetime | None = None
 ) -> datetime:
@@ -302,7 +328,8 @@ def _parse_meeting_date(
     date text (e.g. 'Monday Jul 20, 13:58-14:51'), else today.
     """
     now = (today or datetime.now()).date()
-    for text in (note.title or "", note.date or ""):
+    when = note.date or note.opened_date or ""
+    for text in (note.title or "", when):
         m = re.search(r"(20\\d{2})-(\\d{2})-(\\d{2})", text)
         if m:
             try:
@@ -310,31 +337,23 @@ def _parse_meeting_date(
             except ValueError:
                 pass
 
-    raw = note.date or ""
+    raw = when
     m = re.search(
-        r"\\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\\s+"
+        r"\\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\\s+"
         r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+"
         r"(\\d{1,2})\\b",
         raw,
         re.IGNORECASE,
     )
     if m:
-        month = _MONTH_ABBR[m.group(1)[:3].lower()]
-        day = int(m.group(2))
-        year = now.year
-        try:
-            candidate = datetime(year, month, day).date()
-        except ValueError:
-            candidate = None
-        if candidate is not None:
-            # UI omits year; if the day is far in the future, it was last year.
-            if (candidate - now).days > 180:
-                try:
-                    candidate = datetime(year - 1, month, day).date()
-                except ValueError:
-                    candidate = None
-            if candidate is not None:
-                return datetime(candidate.year, candidate.month, candidate.day)
+        day_found = _year_for(
+            _MONTH_ABBR[m.group(2)[:3].lower()],
+            int(m.group(3)),
+            _WEEKDAY_ABBR[m.group(1)[:3].lower()],
+            now,
+        )
+        if day_found is not None:
+            return datetime(day_found.year, day_found.month, day_found.day)
 
     m = re.search(
         r"\\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
@@ -387,7 +406,7 @@ def _is_due(note: zoom_notes.NoteRef, index: IndexStore) -> bool:
 
 
 def _order_notes_for_processing(
-    notes: list[zoom_notes.NoteRef], index: IndexStore
+    notes: list[zoom_notes.NoteRef], index: IndexStore, scope: str = ""
 ) -> list[zoom_notes.NoteRef]:
     """Process every due note first (newest-first), then optional backfill candidates.
 
@@ -404,7 +423,7 @@ def _order_notes_for_processing(
 
     # Among known-only tail, optionally rotate from watermark for future backfill
     # discovery logging; we do not open known notes unless should_process says so.
-    marks = set(index.watermark_ids())
+    marks = set(index.watermark_ids(scope))
     if marks and known:
         cut = None
         for i, note in enumerate(known):
@@ -416,13 +435,75 @@ def _order_notes_for_processing(
     return due + known
 
 
-def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, stats: RunStats) -> int:
-    """Scan and download. Returns EXIT_OK or EXIT_DEGRADED."""
-    notes = zoom_notes.collect_notes(page, config.MAX_ITEMS, config.MAX_SCROLL_STEPS)
-    notes = _order_notes_for_processing(notes, index)
-    stats.scanned = len(notes)
+def _remove_relocated(index: IndexStore, note_id: str, dest: Path) -> None:
+    """Delete this note's previous file when a re-sync saved it under a new path
+    (e.g. a corrected meeting date), so the vault doesn't keep a stale duplicate.
+
+    Only a file the index says this sync wrote, inside the transcripts folder and
+    named with this note's id, is ever removed.
+    """
+    rec = index.get(note_id) or {}
+    rel = rec.get("file") or ""
+    if not rel:
+        return
+    old = Path(rel) if Path(rel).is_absolute() else config.BASE_DIR / rel
+    try:
+        old_res, dest_res = old.resolve(), dest.resolve()
+        old_res.relative_to(config.TRANSCRIPTS_DIR.resolve())
+    except (OSError, ValueError):
+        return
+    key = rec.get("id") or note_id
+    ids = {note_id, key, *(rec.get("aliases") or [])}
+    if old_res == dest_res or not any(f"__{i}." in old_res.name for i in ids if i):
+        return
+    try:
+        if old_res.is_file():
+            old_res.unlink()
+            log.info("Removed previous copy at old path: %s", old_res.name)
+    except OSError as exc:
+        log.warning("Could not remove previous copy %s: %s", old_res.name, exc)
+
+
+def _scan_scope(source: str, list_type: str) -> str:
+    """Index scan-state key: "" for My Notes (original layout), else per list."""
+    if source == zoom_notes.SOURCE_SHARED:
+        return f"shared:{list_type or 'All types'}"
+    return ""
+
+
+def process_notes(
+    page,
+    index: IndexStore,
+    lock: lockfile.LockHandle | None,
+    stats: RunStats,
+    *,
+    source: str = zoom_notes.SOURCE_MY_NOTES,
+    list_type: str = "",
+) -> int:
+    """Scan one list and download. Returns EXIT_OK or EXIT_DEGRADED.
+
+    source="mynotes" walks the My Notes list (default). source="shared" walks
+    Home > Shared with me, filtered to list_type ("" = all types).
+    """
+    shared = source == zoom_notes.SOURCE_SHARED
+    scope = _scan_scope(source, list_type)
+    if shared:
+        where = f"Shared with me ({list_type or 'All types'})"
+        if not zoom_notes.open_shared_list(page, list_type):
+            log.info("%s: no notes listed.", where)
+            return EXIT_OK
+        notes = zoom_notes.collect_shared_notes(page, list_type)
+        open_fn = zoom_notes.open_shared_note
+    else:
+        where = "My Notes"
+        notes = zoom_notes.collect_notes(page, config.MAX_ITEMS, config.MAX_SCROLL_STEPS)
+        open_fn = zoom_notes.open_note
+    notes = _order_notes_for_processing(notes, index, scope)
+    stats.scanned += len(notes)
     due_count = sum(1 for n in notes if _is_due(n, index))
-    log.info("Found %d note(s) after scan/scroll (%d due).", len(notes), due_count)
+    log.info("%s: found %d note(s) after scan/scroll (%d due).", where, len(notes), due_count)
+    if shared and not notes:
+        return EXIT_OK
     if not notes:
         if zoom_notes.is_logged_in(page):
             log.warning(
@@ -468,7 +549,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
         label = config.note_label(note.metadata_id(), note.title)
         log.info("Processing due note %s", label)
         try:
-            zoom_notes.open_note(page, note)
+            open_fn(page, note)
         except OpenMismatchError as exc:
             log.error("Open mismatch for %s: %s", label, exc)
             stats.failed += 1
@@ -482,7 +563,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 title=note.title,
                 status=STATUS_RETRYABLE,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 last_outcome="open_mismatch",
                 last_error=str(exc)[:300],
             )
@@ -499,7 +580,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 title=note.title,
                 status=STATUS_RETRYABLE,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 last_outcome="open_error",
                 last_error=str(exc)[:300],
             )
@@ -514,6 +595,10 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
 
         if not index.should_process(note_id) and not index.should_process(meta_id):
             log.info("Already have %s (resolved). Skipping.", label)
+            # Same note reached via another list/id (e.g. a different shared
+            # filter): record the alias so it isn't reopened on every run.
+            if meta_id != note_id:
+                index.add_alias(note_id, meta_id)
             consecutive_known += 1
             stats.skipped_known += 1
             if consecutive_known >= config.STOP_AFTER_KNOWN:
@@ -534,7 +619,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_RETRYABLE,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="error",
                 last_error=str(exc)[:300],
@@ -542,6 +627,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
             continue
 
         if result.outcome == DownloadOutcome.DOWNLOADED:
+            _remove_relocated(index, note_id, dest)
             try:
                 rel = str(dest.relative_to(config.BASE_DIR))
             except ValueError:
@@ -552,7 +638,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_DOWNLOADED,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 file=rel,
                 aliases=aliases,
                 size=result.size,
@@ -581,7 +667,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_NO_TRANSCRIPT,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="absent",
                 last_error=result.error,
@@ -599,7 +685,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_RETRYABLE,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="selector_broken",
                 last_error=result.error,
@@ -615,7 +701,7 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
                 status=STATUS_RETRYABLE,
                 source_url=note.url,
                 host=note.host,
-                meeting_date=note.date,
+                meeting_date=note.date or note.opened_date,
                 aliases=aliases,
                 last_outcome="retryable",
                 last_error=result.error,
@@ -627,14 +713,21 @@ def process_notes(page, index: IndexStore, lock: lockfile.LockHandle | None, sta
     # Persist watermark so the next run can continue deeper into history.
     top_ids = [n.metadata_id() for n in notes[:5]]
     index.mark_scan(
+        scope=scope,
         last_run_at=datetime.now().isoformat(timespec="seconds"),
         watermark_ids=last_processed_ids or top_ids,
         last_top_ids=top_ids,
         reached_end=reached_end and consecutive_known >= config.STOP_AFTER_KNOWN,
-        last_scanned_count=stats.scanned,
+        last_scanned_count=len(notes),
         last_downloaded=stats.downloaded,
     )
     return EXIT_DEGRADED if degraded else EXIT_OK
+
+
+def _worse_exit(a: int, b: int) -> int:
+    """Combine per-list exit codes: hard failure > degraded > ok."""
+    rank = {EXIT_OK: 0, EXIT_DEGRADED: 1, EXIT_HARD: 2}
+    return a if rank.get(a, 0) >= rank.get(b, 0) else b
 
 
 def ensure_authenticated(session: procs.BrowserSession) -> procs.BrowserSession:
@@ -695,7 +788,7 @@ def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:
     backfill = index.requeue_pre_transcript()
     if backfill:
         log.info(
-            "Re-queued %d already-downloaded note(s) to append the raw transcript.",
+            "Re-queued %d already-downloaded note(s) to regenerate in the current layout.",
             backfill,
         )
 
@@ -719,6 +812,25 @@ def run_browser_phase(lock: lockfile.LockHandle | None = None) -> int:
         session.start()
         session = ensure_authenticated(session)
         code = process_notes(session.page, index, lock, stats)
+
+        if config.INCLUDE_SHARED and code != EXIT_HARD:
+            for list_type in config.shared_types() or [""]:
+                try:
+                    shared_code = process_notes(
+                        session.page,
+                        index,
+                        lock,
+                        stats,
+                        source=zoom_notes.SOURCE_SHARED,
+                        list_type=list_type,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.exception(
+                        "Shared with me (%s) failed: %s", list_type or "All types", exc
+                    )
+                    zoom_notes.save_diagnostics(session.page, "shared-list-error")
+                    shared_code = EXIT_DEGRADED
+                code = _worse_exit(code, shared_code)
 
         try:
             if session.context is not None:
@@ -899,7 +1011,8 @@ _DEFAULT_NOTES_URL = "https://docs.zoom.us/notes?from=client"
 NOTES_URL = os.environ.get("ZOOM_NOTES_URL", _DEFAULT_NOTES_URL)
 
 # Hostnames allowed for automated navigation (authenticated browser).
-_DEFAULT_ALLOWED_HOSTS = ("docs.zoom.us",)
+# mynotes.zoom.us is the viewer a shared "My Notes" note opens in (a pop-up).
+_DEFAULT_ALLOWED_HOSTS = ("docs.zoom.us", "mynotes.zoom.us")
 ALLOWED_HOSTS = tuple(
     h.strip().lower()
     for h in os.environ.get("ZOOM_ALLOWED_HOSTS", ",".join(_DEFAULT_ALLOWED_HOSTS)).split(",")
@@ -1007,13 +1120,14 @@ def new_context(browser, use_saved_state: bool = True):
     ctx = browser.new_context(**kwargs)
     ctx.set_default_navigation_timeout(NAV_TIMEOUT_MS)
     ctx.set_default_timeout(ACTION_TIMEOUT_MS)
-    try:
-        ctx.grant_permissions(
-            ["clipboard-read", "clipboard-write"],
-            origin="https://docs.zoom.us",
-        )
-    except Exception:
-        pass
+    for host in ALLOWED_HOSTS:
+        try:
+            ctx.grant_permissions(
+                ["clipboard-read", "clipboard-write"],
+                origin=f"https://{host}",
+            )
+        except Exception:
+            pass
     return ctx
 
 
@@ -1033,16 +1147,16 @@ def save_storage_state(context) -> None:
     tmp.replace(STORAGE_STATE)
 
 
-def validate_notes_url(url: str = None) -> str:
-    """Validate NOTES_URL is https and on an allowed Zoom host. Returns the URL."""
+def validate_notes_url(url: str = None, *, name: str = "ZOOM_NOTES_URL") -> str:
+    """Validate a list URL is https and on an allowed Zoom host. Returns the URL."""
     candidate = (url if url is not None else NOTES_URL).strip()
     parsed = urlparse(candidate)
     if parsed.scheme.lower() != "https":
-        raise ValueError(f"ZOOM_NOTES_URL must be https, got scheme={parsed.scheme!r}")
+        raise ValueError(f"{name} must be https, got scheme={parsed.scheme!r}")
     host = (parsed.hostname or "").lower()
     if host not in ALLOWED_HOSTS:
         raise ValueError(
-            f"ZOOM_NOTES_URL host {host!r} is not allowed; allowed={list(ALLOWED_HOSTS)}"
+            f"{name} host {host!r} is not allowed; allowed={list(ALLOWED_HOSTS)}"
         )
     return candidate
 
@@ -1094,6 +1208,27 @@ MAX_LIST_ROWS = _env_int("ZOOM_MAX_LIST_ROWS", 2000, minimum=50, maximum=20000)
 # Optional CSS/Playwright selector for the notes list's "load more" control,
 # tried before the built-in candidates (e.g. 'button[aria-label="Load more"]').
 LOAD_MORE_SELECTOR = (os.environ.get("ZOOM_LOAD_MORE_SELECTOR") or "").strip()
+
+# --- "Shared with me" -------------------------------------------------------
+# Also sync notes other people shared with you (Home > "Shared with me" at
+# docs.zoom.us/shared): meeting summaries from calls someone else hosted, and
+# My Notes they shared. Off by default. Shared summaries usually have no
+# downloadable transcript, so only the summary content is saved for those.
+INCLUDE_SHARED = _env_bool("ZOOM_INCLUDE_SHARED", False)
+_DEFAULT_SHARED_URL = "https://docs.zoom.us/shared"
+SHARED_URL = os.environ.get("ZOOM_SHARED_URL", _DEFAULT_SHARED_URL)
+
+# Which "Select file type" filters to walk on the Shared with me list, in order
+# (comma-separated, matched against the filter's option labels). Empty means
+# "All types" in one pass (includes plain docs, not just meeting notes).
+_DEFAULT_SHARED_TYPES = "Meeting summaries,My Notes"
+
+
+def shared_types() -> List[str]:
+    raw = os.environ.get("ZOOM_SHARED_TYPES")
+    if raw is None:
+        raw = _DEFAULT_SHARED_TYPES
+    return [t.strip() for t in raw.split(",") if t.strip()]
 
 # Timeouts (milliseconds).
 NAV_TIMEOUT_MS = _env_int("ZOOM_NAV_TIMEOUT_MS", 45000, minimum=1000)
@@ -1172,6 +1307,8 @@ def note_label(note_id: str, title: str = "") -> str:
 def validate_config() -> None:
     """Validate configuration early; raise ValueError on bad values."""
     validate_notes_url(NOTES_URL)
+    if INCLUDE_SHARED:
+        validate_notes_url(SHARED_URL, name="ZOOM_SHARED_URL")
     # Touch validated ints already parsed at import; re-check backoff.
     absent_backoff_hours()
     if not ALLOWED_HOSTS:
@@ -1218,9 +1355,16 @@ def prune_old_logs(directory: Path = None, retention_days: int = None) -> int:
 Workflow:
   1. Open My Notes list at docs.zoom.us/notes
   2. Open each note
-  3. Top-right \u22EE menu \u2192 "Copy page content" (the note summary)
+  3. Top-right \u22EE menu \u2192 Export \u2192 "Markdown (.md)" (the note as Markdown);
+     falls back to \u22EE \u2192 "Copy page content" (plain text) if the export fails
   4. Top-right \u22EE menu \u2192 "Download transcript" (the raw transcript, when available)
-  5. Save one .md file: summary on top, raw transcript appended at the bottom
+  5. Save one .md file: the note on top, the transcript tidied into a
+     "## Transcript" section at the bottom
+
+Optionally (ZOOM_INCLUDE_SHARED=1) the same capture runs over Home >
+"Shared with me" (docs.zoom.us/shared): that list is a virtualized table,
+filtered by file type, and each row opens as its own /doc/<id> page, so the
+list is reopened for every note.
 
 Selectors are centralized and role/text based where possible.
 """
@@ -1230,6 +1374,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from enum import Enum
@@ -1353,7 +1498,8 @@ OPENED_TITLE_DENYLIST = {
 }
 
 _ID_FROM_URL = re.compile(
-    r"/notes/([A-Za-z0-9_\\-]{6,})|[?&](?:doc|docId|noteId|id)=([A-Za-z0-9_\\-]{6,})"
+    r"/(?:notes|doc)/([A-Za-z0-9_\\-]{6,})|[?&](?:doc|docId|noteId|id)=([A-Za-z0-9_\\-]{6,})"
+    r"|//mynotes\\.[^/]+/([A-Za-z0-9_\\-]{6,})"
 )
 
 
@@ -1378,6 +1524,10 @@ class OpenMismatchError(RuntimeError):
     """Opened note title does not match the intended list row."""
 
 
+SOURCE_MY_NOTES = "mynotes"
+SOURCE_SHARED = "shared"
+
+
 @dataclass
 class NoteRef:
     index: int
@@ -1387,16 +1537,29 @@ class NoteRef:
     note_id: str = ""
     url: str = ""
     raw_text: str = ""
+    # "mynotes" (My Notes list) or "shared" (Home > Shared with me).
+    source: str = SOURCE_MY_NOTES
+    # Shared list only: the file-type filter the row was listed under ("" = all).
+    list_type: str = ""
+    # Shared list only: occurrence of this title+sharer counted from the oldest
+    # row, so recurring meetings with the same title get distinct, stable ids.
+    dup_rank: int = 0
+    # Meeting date read from the opened note (shared rows list no meeting date).
+    opened_date: str = ""
 
     def stable_id(self) -> str:
         """Stable dedup key: prefer real note id, else hash of metadata."""
         if self.note_id:
             return self.note_id
-        seed = f"{self.title}|{self.host}|{self.date}".encode("utf-8")
-        return "h_" + hashlib.sha1(seed).hexdigest()[:16]
+        return self.metadata_id()
 
     def metadata_id(self) -> str:
-        seed = f"{self.title}|{self.host}|{self.date}".encode("utf-8")
+        if self.source == SOURCE_SHARED:
+            seed = (
+                f"shared|{self.list_type}|{self.title}|{self.host}|{self.dup_rank}"
+            ).encode("utf-8")
+        else:
+            seed = f"{self.title}|{self.host}|{self.date}".encode("utf-8")
         return "h_" + hashlib.sha1(seed).hexdigest()[:16]
 
 
@@ -1474,7 +1637,7 @@ def _note_id_from_url(url: str) -> str:
     m = _ID_FROM_URL.search(url or "")
     if not m:
         return ""
-    return m.group(1) or m.group(2) or ""
+    return m.group(1) or m.group(2) or m.group(3) or ""
 
 
 def _clean(text: str) -> str:
@@ -1748,6 +1911,50 @@ def _normalize(s: str) -> str:
     return re.sub(r"\\s+", " ", (s or "")).strip().lower()
 
 
+def _park_mouse(page: Page) -> None:
+    """Move the pointer off the sidebar so its hover tooltips close.
+
+    After an earlier click the pointer can rest on a sidebar button (e.g.
+    "More"), whose tooltip opens to the right over the notes list and swallows
+    clicks on list rows.
+    """
+    try:
+        vp = page.viewport_size or {"width": 1400, "height": 900}
+        page.mouse.move(vp["width"] - 5, vp["height"] - 5)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+    except PWError:
+        pass
+
+
+def click_past_overlays(page: Page, target: Locator) -> Optional[str]:
+    """Click target even if a tooltip, coach mark or late pop-up covers it.
+
+    Clears hover tooltips and dialogs first; if the real click is still
+    intercepted, sends the click event to the element itself. Returns None on
+    success or an error string.
+    """
+    _park_mouse(page)
+    dismiss_dialogs(page)
+    try:
+        target.click(timeout=min(config.ACTION_TIMEOUT_MS, 8000))
+        return None
+    except PWError:
+        pass
+    _park_mouse(page)
+    dismiss_dialogs(page)
+    try:
+        target.click(timeout=4000)
+        return None
+    except PWError:
+        pass
+    try:
+        target.dispatch_event("click")
+        return None
+    except PWError as exc:
+        return str(exc)[:240]
+
+
 def open_note(page: Page, note: NoteRef) -> None:
     """Click the note row matching metadata and verify the note view loaded."""
     items = _all_visible(page, SELECTORS["note_items"])
@@ -1773,12 +1980,397 @@ def open_note(page: Page, note: NoteRef) -> None:
     if target is None:
         raise RuntimeError(f"Could not locate note row for {note.title!r}")
 
-    target.click(timeout=config.ACTION_TIMEOUT_MS)
+    err = click_past_overlays(page, target)
+    if err:
+        raise RuntimeError(f"Could not open note {note.title!r}: {err}")
     # Client-side view swap; wait for note body/title (not just shell chrome).
     page.wait_for_timeout(2500)
     _wait_opened(page, note)
     note.url = page.url
     note.note_id = _note_id_from_url(page.url)
+
+
+# --- "Shared with me" list (docs.zoom.us/shared) ---------------------------
+
+# Finds the scroll container of the virtualized table and collects every row
+# (rows outside the viewport are unmounted, so it scrolls and merges by
+# aria-rowindex). Columns are located by header text, with positional fallback.
+_JS_SHARED_ROWS = r"""
+async (maxSteps) => {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const lastLine = (s) => {
+    const ls = (s || '').split('\\n').map(x => x.trim()).filter(Boolean);
+    return ls.length ? ls[ls.length - 1] : '';
+  };
+  const headers = [...document.querySelectorAll('[role=columnheader]')]
+    .map(h => clean(h.innerText).toLowerCase());
+  const col = (name, fb) => {
+    const i = headers.findIndex(h => h === name || h.startsWith(name));
+    return i >= 0 ? i : fb;
+  };
+  const iName = col('name', 1), iBy = col('shared by', 2), iWhen = col('shared time', 3);
+  const first = document.querySelector('[role=row][aria-rowindex]');
+  if (!first) return [];
+  let sc = first.parentElement;
+  while (sc && !(sc.scrollHeight > sc.clientHeight + 5 &&
+                 /(auto|scroll)/.test(getComputedStyle(sc).overflowY))) {
+    sc = sc.parentElement;
+  }
+  const seen = new Map();
+  const grab = () => {
+    for (const r of document.querySelectorAll('[role=row][aria-rowindex]')) {
+      const idx = Number(r.getAttribute('aria-rowindex'));
+      if (!Number.isFinite(idx) || seen.has(idx)) continue;
+      const cells = [...r.querySelectorAll('[role=cell]')];
+      seen.set(idx, {
+        index: idx,
+        title: clean(cells[iName] && cells[iName].innerText),
+        sharedBy: lastLine(cells[iBy] && cells[iBy].innerText),
+        sharedTime: clean(cells[iWhen] && cells[iWhen].innerText),
+      });
+    }
+  };
+  if (sc) { sc.scrollTop = 0; await sleep(300); }
+  grab();
+  let stall = 0;
+  for (let step = 0; sc && step < maxSteps && stall < 3; step++) {
+    const before = sc.scrollTop, n = seen.size;
+    sc.scrollTop = before + Math.max(200, sc.clientHeight * 0.8);
+    await sleep(350);
+    grab();
+    stall = (sc.scrollTop === before && seen.size === n) ? stall + 1 : 0;
+  }
+  if (sc) sc.scrollTop = 0;
+  return [...seen.values()].sort((a, b) => a.index - b.index);
+}
+"""
+
+# Scrolls the virtualized table until the row with aria-rowindex == idx is
+# mounted, then centers it. Returns true when the row is on screen.
+_JS_SCROLL_TO_ROW = r"""
+async ([idx, maxSteps]) => {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const sel = \`[role=row][aria-rowindex="\${idx}"]\`;
+  const first = document.querySelector('[role=row][aria-rowindex]');
+  let sc = first && first.parentElement;
+  while (sc && !(sc.scrollHeight > sc.clientHeight + 5 &&
+                 /(auto|scroll)/.test(getComputedStyle(sc).overflowY))) {
+    sc = sc.parentElement;
+  }
+  if (!sc) return !!document.querySelector(sel);
+  sc.scrollTop = 0;
+  await sleep(250);
+  for (let step = 0; step < maxSteps; step++) {
+    const r = document.querySelector(sel);
+    if (r) { r.scrollIntoView({block: 'center'}); await sleep(250); return true; }
+    const before = sc.scrollTop;
+    sc.scrollTop = before + Math.max(200, sc.clientHeight * 0.8);
+    await sleep(250);
+    if (sc.scrollTop === before) break;
+  }
+  return !!document.querySelector(sel);
+}
+"""
+
+# "Monday Nov 30, 12:59 - 14:01" under the title of an opened meeting summary.
+_MEETING_WHEN_RE = re.compile(
+    r"\\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\\s+"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{1,2}"
+    r"(?:,?\\s*\\d{1,2}:\\d{2}\\s*-\\s*\\d{1,2}:\\d{2})?",
+    re.IGNORECASE,
+)
+
+
+# The survey's X: Zoom puts the "Close" label on the aria-hidden icon inside the
+# button, so match either form.
+_DIALOG_CLOSE = (
+    'button[aria-label="Close" i], '
+    'button:has(svg[aria-label="Close" i]), '
+    'button[title="Close" i]'
+)
+
+
+def _visible_dialogs(page: Page) -> List[Locator]:
+    found: List[Locator] = []
+    try:
+        dialogs = page.locator('[role="dialog"]')
+        count = min(dialogs.count(), 5)
+    except PWError:
+        return found
+    for i in range(count):
+        try:
+            if dialogs.nth(i).is_visible():
+                found.append(dialogs.nth(i))
+        except PWError:
+            continue
+    return found
+
+
+def dismiss_dialogs(page: Page) -> int:
+    """Close pop-up dialogs (e.g. the Canvas welcome survey).
+
+    Only the dialog's X (Close) button or the Escape key is used, so no survey
+    answer or other choice is ever submitted. Returns how many were closed.
+    """
+    closed = 0
+    for dlg in _visible_dialogs(page):
+        try:
+            btn = dlg.locator(_DIALOG_CLOSE)
+            if btn.count() and btn.first.is_visible():
+                _safe_click(btn.first, timeout_ms=3000)
+            page.wait_for_timeout(300)
+            if dlg.is_visible():
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(400)
+            if not dlg.is_visible():
+                closed += 1
+        except PWError:
+            continue
+    return closed
+
+
+def _wait_for_shared_rows(page: Page, timeout_ms: int) -> bool:
+    try:
+        page.locator('[role="row"][aria-rowindex]').first.wait_for(
+            state="visible", timeout=timeout_ms
+        )
+        return True
+    except (PWTimeoutError, PWError):
+        return False
+
+
+def _shared_filter_label(combo: Locator) -> str:
+    try:
+        return _clean(combo.inner_text(timeout=2000))
+    except PWError:
+        return ""
+
+
+def _select_shared_type(page: Page, list_type: str, attempts: int = 4) -> None:
+    """Pick a 'Select file type' option; raises when the filter can't be applied.
+
+    The welcome survey can pop up a moment after the list renders and swallow
+    clicks, so each attempt closes dialogs first and verifies the result.
+    """
+    combo = page.get_by_role("combobox", name=re.compile(r"file\\s*type", re.I)).first
+    try:
+        combo.wait_for(state="visible", timeout=config.ACTION_TIMEOUT_MS)
+    except (PWTimeoutError, PWError) as exc:
+        raise RuntimeError("Shared with me: file type filter not found") from exc
+
+    want = list_type.lower()
+    option = page.get_by_role("option", name=list_type, exact=True).first
+    problem = ""
+    for _ in range(attempts):
+        dismiss_dialogs(page)
+        if _shared_filter_label(combo).lower() == want:
+            return
+        err = _safe_click(combo)
+        if err:
+            problem = f"could not open file type filter: {err}"
+            _dismiss_menu(page)
+            continue
+        try:
+            option.wait_for(state="visible", timeout=4000)
+        except (PWTimeoutError, PWError):
+            problem = f"no file type option named {list_type!r}"
+            _dismiss_menu(page)  # closes the dropdown or a dialog that blocked it
+            page.wait_for_timeout(800)
+            continue
+        err = _safe_click(option)
+        if err:
+            problem = f"could not pick {list_type!r}: {err}"
+            _dismiss_menu(page)
+            continue
+        page.wait_for_timeout(1500)
+        shown = _shared_filter_label(combo)
+        if shown.lower() == want:
+            return
+        problem = f"file type filter shows {shown!r}, expected {list_type!r}"
+        _dismiss_menu(page)
+    raise RuntimeError(f"Shared with me: {problem}")
+
+
+def open_shared_list(page: Page, list_type: str = "") -> bool:
+    """Load Home > Shared with me, filtered to list_type. True when rows show.
+
+    The filter resets on every page load, so it is re-applied each time.
+    """
+    page.goto(config.SHARED_URL, wait_until="domcontentloaded")
+    page.wait_for_timeout(2500)
+    dismiss_dialogs(page)
+    _wait_for_shared_rows(page, config.ACTION_TIMEOUT_MS)
+    dismiss_dialogs(page)
+    if list_type:
+        _select_shared_type(page, list_type)
+    # An empty filtered list has no rows at all; that is not an error.
+    return _wait_for_shared_rows(page, 5000)
+
+
+def _shared_rows(page: Page) -> List[dict]:
+    steps = max(config.MAX_SCROLL_STEPS, 30)
+    rows = page.evaluate(_JS_SHARED_ROWS, steps) or []
+    return [r for r in rows if isinstance(r, dict) and _clean(r.get("title", ""))]
+
+
+def collect_shared_notes(page: Page, list_type: str = "") -> List[NoteRef]:
+    """Read every row of the (already open) Shared with me list as NoteRefs."""
+    rows = _shared_rows(page)[: config.MAX_LIST_ROWS]
+    notes: List[NoteRef] = []
+    for r in rows:
+        title = _clean(r.get("title", ""))
+        if _is_nav_title(title):
+            continue
+        notes.append(
+            NoteRef(
+                index=int(r.get("index", len(notes))),
+                title=title,
+                host=_strip_avatar_initials(r.get("sharedBy", "")),
+                raw_text=" | ".join(
+                    _clean(r.get(k, "")) for k in ("title", "sharedBy", "sharedTime")
+                ),
+                source=SOURCE_SHARED,
+                list_type=list_type,
+            )
+        )
+    # Newest rows are on top; rank duplicates from the bottom (oldest = 0) so a
+    # newly shared instance of a recurring meeting doesn't shift existing ids.
+    counts: dict = {}
+    for note in reversed(notes):
+        key = (note.title.lower(), note.host.lower())
+        note.dup_rank = counts.get(key, 0)
+        counts[key] = note.dup_rank + 1
+    return notes
+
+
+def _strip_avatar_initials(name: str) -> str:
+    """'AS Alec Schweikert' -> 'Alec Schweikert' (avatar initials prefix the name)."""
+    parts = _clean(name).split(" ")
+    if len(parts) >= 2 and parts[0].isupper() and 1 <= len(parts[0]) <= 3:
+        rest = [w for w in parts[1:] if w]
+        if "".join(w[0] for w in rest).upper().startswith(parts[0]):
+            return " ".join(rest)
+    return _clean(name)
+
+
+def _shared_row_matches(row: dict, note: NoteRef) -> bool:
+    return (
+        _normalize(row.get("title", "")) == _normalize(note.title)
+        and _normalize(_strip_avatar_initials(row.get("sharedBy", "")))
+        == _normalize(note.host)
+    )
+
+
+def _locate_shared_row(page: Page, note: NoteRef) -> int:
+    """Return the current aria-rowindex for note (the list may have shifted)."""
+    # Rows matching title + sharer, top-to-bottom (newest first).
+    same = [r for r in _shared_rows(page) if _shared_row_matches(r, note)]
+    # dup_rank counts from the bottom (oldest = 0).
+    pos = len(same) - 1 - note.dup_rank
+    if not same or pos < 0:
+        raise RuntimeError(f"Shared row for {note.title!r} is no longer listed")
+    return int(same[pos]["index"])
+
+
+def read_meeting_when(page: Page) -> str:
+    """Meeting day/time text shown under an opened note's title ('' if none)."""
+    try:
+        text = page.evaluate(
+            "() => (document.body && document.body.innerText || '').slice(0, 6000)"
+        )
+    except PWError:
+        return ""
+    m = _MEETING_WHEN_RE.search(text or "")
+    return _clean(m.group(0)) if m else ""
+
+
+def _follow_popup(page: Page, popup: Page) -> None:
+    """Load a pop-up's URL in the main page and close the pop-up.
+
+    Keeps every capture on the one page sync passes around. Only hosts in
+    ZOOM_ALLOWED_HOSTS are followed.
+    """
+    url = ""
+    try:
+        deadline = time.monotonic() + config.NAV_TIMEOUT_MS / 1000
+        while time.monotonic() < deadline:
+            url = popup.url or ""
+            if url and url != "about:blank":
+                break
+            popup.wait_for_timeout(250)
+    finally:
+        try:
+            popup.close()
+        except PWError:
+            pass
+    host = (urlparse(url).hostname or "").lower()
+    if host not in config.ALLOWED_HOSTS:
+        raise RuntimeError(
+            f"Shared note opened {config.redact_url(url) or 'a blank page'}, "
+            "which is not on an allowed Zoom host"
+        )
+    page.goto(url, wait_until="domcontentloaded")
+
+
+def open_shared_note(page: Page, note: NoteRef) -> None:
+    """Open a Shared with me row (navigates to its /doc/<id> page) and verify it."""
+    if not open_shared_list(page, note.list_type):
+        raise RuntimeError("Shared with me list is empty or did not load")
+    idx = _locate_shared_row(page, note)
+    steps = max(config.MAX_SCROLL_STEPS, 30)
+    if not page.evaluate(_JS_SCROLL_TO_ROW, [idx, steps]):
+        raise RuntimeError(f"Could not scroll to shared row for {note.title!r}")
+
+    row = page.locator(f'[role="row"][aria-rowindex="{idx}"]').first
+    link = row.get_by_role("link").first
+    # Meeting summaries open in place as /doc/<id>; a shared "My Notes" opens a
+    # pop-up viewer (mynotes.zoom.us/<id>). Watch for either.
+    popups: List[Page] = []
+
+    def _on_page(new_page: Page) -> None:
+        popups.append(new_page)
+
+    page.context.on("page", _on_page)
+    opened = ""
+    problem = "did not open"
+    try:
+        for attempt in range(3):
+            # A late pop-up (welcome survey) can swallow the click; close and retry.
+            target = link if link.count() else row
+            err = click_past_overlays(page, target)
+            if err:
+                problem = f"click failed: {err}"
+            wait_s = 8 if attempt < 2 else config.NAV_TIMEOUT_MS / 1000
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                if "/doc/" in (page.url or ""):
+                    opened = "doc"
+                    break
+                if popups:
+                    opened = "popup"
+                    break
+                page.wait_for_timeout(250)
+            if opened:
+                break
+            _dismiss_menu(page)
+            if not page.evaluate(_JS_SCROLL_TO_ROW, [idx, steps]):
+                problem = "row scrolled out of reach"
+    finally:
+        try:
+            page.context.remove_listener("page", _on_page)
+        except Exception:
+            pass
+    if not opened:
+        raise RuntimeError(f"Shared note {note.title!r} {problem}")
+    if opened == "popup":
+        _follow_popup(page, popups[-1])
+    page.wait_for_timeout(2500)
+    dismiss_dialogs(page)
+    _wait_opened(page, note)
+    note.url = page.url
+    note.note_id = _note_id_from_url(page.url)
+    note.opened_date = read_meeting_when(page)
 
 
 def _titles_compatible(want: str, shown: str) -> bool:
@@ -2133,6 +2725,218 @@ def _capture_summary_text(page: Page) -> tuple[str, str, str]:
     return "", "retryable", detail
 
 
+def _menuitem_named(page: Page, pattern: re.Pattern[str]) -> Optional[Locator]:
+    """Visible menu item whose accessible name or text matches pattern."""
+    item = _menuitem_by_name(page, pattern)
+    if item is not None:
+        return item
+    try:
+        loc = page.locator('[role="menuitem"]').filter(has_text=pattern)
+        for i in range(min(loc.count(), 10)):
+            if loc.nth(i).is_visible():
+                return loc.nth(i)
+    except PWError:
+        pass
+    return None
+
+
+def _tidy_markdown(text: str) -> str:
+    """Normalize Zoom's exported Markdown: BOM, CRLF, trailing spaces, blank runs."""
+    text = (text or "").lstrip("\\ufeff").replace("\\r\\n", "\\n").replace("\\r", "\\n")
+    lines = [ln.rstrip() for ln in text.split("\\n")]
+    out: List[str] = []
+    for ln in lines:
+        if not ln and out and not out[-1]:
+            continue
+        out.append(ln)
+    return "\\n".join(out).strip()
+
+
+def _capture_markdown_export(page: Page) -> tuple[str, str, str]:
+    """\u22EE \u2192 Export \u2192 Markdown (.md) \u2192 downloaded file text.
+
+    Returns (text, status, detail). status is one of:
+      "ok"      Markdown captured
+      "absent"  no Export / Markdown menu item (caller falls back to copy)
+      "failed"  the item was there but the download failed
+    """
+    kebabs = _all_kebabs(page)
+    if not kebabs:
+        return "", "absent", "page options (\u22EE) not found"
+
+    last_error = "Export > Markdown menu item missing"
+    saw_item = False
+    for kebab in kebabs[:6]:
+        _dismiss_menu(page)
+        if _safe_click(kebab):
+            continue
+        page.wait_for_timeout(700)
+        export = _menuitem_named(page, re.compile(r"^\\s*export\\s*$", re.I))
+        if export is None:
+            _dismiss_menu(page)
+            continue
+        # The format list is a submenu: hovering opens it; click as a fallback.
+        try:
+            export.hover(timeout=3000)
+        except PWError:
+            pass
+        page.wait_for_timeout(500)
+        target = _menuitem_named(page, re.compile(r"markdown", re.I))
+        if target is None:
+            _safe_click(export, timeout_ms=3000)
+            page.wait_for_timeout(500)
+            target = _menuitem_named(page, re.compile(r"markdown", re.I))
+        if target is None:
+            _dismiss_menu(page)
+            continue
+        saw_item = True
+        if _is_disabled(target):
+            _dismiss_menu(page)
+            return "", "absent", "Markdown export disabled"
+        try:
+            with page.expect_download(timeout=config.DOWNLOAD_TIMEOUT_MS) as dl_info:
+                click_err = _safe_click(target, timeout_ms=4000)
+                if click_err:
+                    raise PWError(click_err)
+            download = dl_info.value
+            tmp = config.DATA_DIR / f".export-{uuid.uuid4().hex}.tmp"
+            tmp.parent.mkdir(parents=True, exist_ok=True)
+            download.save_as(str(tmp))
+            try:
+                text = tmp.read_text(encoding="utf-8", errors="replace")
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        except (PWTimeoutError, PWError) as exc:
+            last_error = f"Markdown export failed: {str(exc)[:200]}"
+            _dismiss_menu(page)
+            continue
+        _dismiss_menu(page)
+        text = _tidy_markdown(text)
+        if len(text) >= 20:
+            return text, "ok", ""
+        last_error = "exported Markdown was empty"
+    return "", ("failed" if saw_item else "absent"), last_error
+
+
+# "15:29:37 --> 15:29:40" (Zoom) or "00:00:01.000 --> 00:00:04.000" (WebVTT).
+_CUE_TIME = re.compile(
+    r"^\\s*(\\d{1,2}:\\d{2}(?::\\d{2})?)(?:[.,]\\d+)?\\s*-->\\s*\\d{1,2}:\\d{2}(?::\\d{2})?(?:[.,]\\d+)?"
+)
+_SPEAKER = re.compile(r"^([^:\\n]{1,80}?):\\s+(.*)$", re.S)
+
+
+_CLOCK_ONLY = re.compile(r"^\\s*(\\d{1,2}:\\d{2}(?::\\d{2})?)\\s*$")
+_CLOCK = re.compile(r"\\b(\\d{1,2}):(\\d{2}):(\\d{2})\\b")
+_COPY_HEADER = re.compile(r"^(\\S.{0,79}?)\\s+(\\d{1,2}:\\d{2}:\\d{2})$")
+
+
+def _to_local_times(raw: str, local_text: str) -> str:
+    """Shift a downloaded transcript's cue times to the viewer's local times.
+
+    The viewer's Download is in the note owner's time zone with no marker, while
+    the on-screen transcript (local_text) is in ours. The offset between the
+    first cue and the first on-screen time is rounded to 15 minutes, as zones are.
+    """
+    lines = raw.split("\\n")
+    first = next((m for m in map(_CUE_TIME.match, lines) if m), None)
+    local = _CLOCK.search(local_text or "")
+    if not first or not local or first.group(1).count(":") != 2:
+        return raw
+
+    def secs(h: str, m: str, s: str) -> int:
+        return int(h) * 3600 + int(m) * 60 + int(s)
+
+    delta = secs(*local.groups()) - secs(*first.group(1).split(":"))
+    delta = round(delta / 900) * 900 % 86400
+    if not delta:
+        return raw
+
+    def shift(m: re.Match) -> str:
+        t = (secs(*m.groups()) + delta) % 86400
+        return f"{t // 3600:02d}:{t % 3600 // 60:02d}:{t % 60:02d}"
+
+    return "\\n".join(_CLOCK.sub(shift, ln) if _CUE_TIME.match(ln) else ln for ln in lines)
+_INITIALS = re.compile(r"^[A-Z]{1,3}$")
+
+
+def _format_viewer_transcript(text: str) -> str:
+    """The My Notes viewer's transcript: speaker name, a time line, then text.
+
+        AS
+        Alec Schweikert
+        11:53:53
+        I've been pretty nice to you this trip.
+    """
+    lines: List[str] = []
+    for ln in (x.strip() for x in text.split("\\n")):
+        m = _COPY_HEADER.match(ln)
+        # Copy transcript puts "Name 11:53:53" on one line; the page shows two.
+        lines.extend([m.group(1), m.group(2)] if m else [ln])
+    starts = [
+        i for i, ln in enumerate(lines)
+        if _CLOCK_ONLY.match(ln) and i > 0 and lines[i - 1] and not _CLOCK_ONLY.match(lines[i - 1])
+    ]
+    turns: List[str] = []
+    for n, i in enumerate(starts):
+        speaker = lines[i - 1]
+        end = starts[n + 1] - 1 if n + 1 < len(starts) else len(lines)
+        body = [ln for ln in lines[i + 1:end] if ln]
+        # The next turn's avatar initials sit just above its speaker name.
+        if n + 1 < len(starts) and body and _INITIALS.match(body[-1]):
+            body.pop()
+        said = " ".join(body)
+        if said:
+            turns.append(f"**{speaker}** ({_CLOCK_ONLY.match(lines[i]).group(1)}): {said}")
+    return "\\n\\n".join(turns)
+
+
+def format_transcript(raw: str) -> str:
+    """Turn Zoom's downloaded transcript into one Markdown line per turn.
+
+        15:29:37 --> 15:29:40
+        rodney: Yes, good afternoon.
+    becomes
+        **rodney** (15:29:37): Yes, good afternoon.
+
+    Returns "" when raw has no recognizable cues (caller keeps it verbatim).
+    """
+    text = (raw or "").lstrip("\\ufeff").replace("\\r\\n", "\\n").replace("\\r", "\\n")
+    turns: List[str] = []
+    stamp = ""
+    body: List[str] = []
+
+    def flush() -> None:
+        said = " ".join(b.strip() for b in body if b.strip())
+        if stamp and said:
+            m = _SPEAKER.match(said)
+            if m:
+                turns.append(f"**{m.group(1).strip()}** ({stamp}): {m.group(2).strip()}")
+            else:
+                turns.append(f"({stamp}): {said}")
+
+    if not any(_CUE_TIME.match(ln) for ln in text.split("\\n")):
+        return _format_viewer_transcript(text)
+
+    for line in text.split("\\n"):
+        m = _CUE_TIME.match(line)
+        if m:
+            if body and body[-1].strip().isdigit():
+                body.pop()  # WebVTT cue number for this cue
+            flush()
+            stamp, body = m.group(1), []
+            continue
+        if not stamp:
+            continue  # header (WEBVTT, title) before the first cue
+        if not line.strip():
+            continue
+        body.append(line)
+    flush()
+    return "\\n\\n".join(turns)
+
+
 def _is_disabled(locator: Locator) -> bool:
     """True if a menu item is present but disabled/greyed out."""
     try:
@@ -2230,11 +3034,15 @@ def _capture_raw_transcript(page: Page) -> tuple[str, str, str]:
 
 
 def _compose_markdown(summary: str, transcript: str) -> str:
-    """Summary on top; raw transcript appended under a heading when present."""
+    """Note on top; transcript tidied into a '## Transcript' section when present."""
     body = (summary or "").strip()
     tx = (transcript or "").strip()
     if tx:
-        body = f"{body}\\n\\n---\\n\\n## Raw transcript\\n\\n{tx}"
+        tidy = format_transcript(tx)
+        if tidy:
+            body = f"{body}\\n\\n## Transcript\\n\\n{tidy}"
+        else:
+            body = f"{body}\\n\\n## Transcript\\n\\n\`\`\`text\\n{tx}\\n\`\`\`"
     return body
 
 
@@ -2269,14 +3077,161 @@ def _extract_transcript_from_page(page: Page) -> str:
     return best
 
 
-def download_transcript(page: Page, dest: Path) -> DownloadResult:
-    """Capture a note as one .md: summary (Copy page content) + raw transcript.
+def _visible_button(page: Page, name: str, *, popup: Optional[bool] = None) -> Optional[Locator]:
+    """Visible button with this exact name; popup filters on aria-haspopup."""
+    try:
+        loc = page.get_by_role("button", name=name, exact=True)
+        for i in range(min(loc.count(), 10)):
+            item = loc.nth(i)
+            if not item.is_visible():
+                continue
+            if popup is not None:
+                has = (item.get_attribute("aria-haspopup") or "").lower() in ("true", "menu")
+                if has != popup:
+                    continue
+            return item
+    except PWError:
+        pass
+    return None
 
-    Kept name for sync.py compatibility. The summary is captured first, then the
-    raw transcript via the 'Download transcript' menu item (when available) is
-    appended at the bottom under a heading.
+
+def _is_notes_viewer(page: Page) -> bool:
+    """The mynotes.zoom.us viewer (shared My Notes): Notes / Transcript tabs."""
+    return (
+        _visible_button(page, "Copy summary") is not None
+        or _visible_button(page, "Copy transcript") is not None
+    )
+
+
+def _viewer_tab(page: Page, name: str) -> str:
+    """Switch the viewer to a tab; returns an error string, "" on success."""
+    # The live viewer's Notes / Transcript switches are role="tab", not buttons.
+    btn = None
+    try:
+        tabs = page.get_by_role("tab", name=name, exact=True)
+        if tabs.count() and tabs.first.is_visible():
+            btn = tabs.first
+    except PWError:
+        pass
+    btn = btn or _visible_button(page, name)
+    if btn is None:
+        return f"{name} tab not found"
+    err = _safe_click(btn, timeout_ms=4000)
+    page.wait_for_timeout(1200)
+    return f"{name} tab click failed: {err}" if err else ""
+
+
+def _download_text(page: Page, trigger: Locator, label: str) -> tuple[str, str]:
+    """Click trigger, capture the download, return (text, error)."""
+    try:
+        with page.expect_download(timeout=config.DOWNLOAD_TIMEOUT_MS) as dl_info:
+            err = _safe_click(trigger, timeout_ms=4000)
+            if err:
+                raise PWError(err)
+        download = dl_info.value
+        tmp = config.DATA_DIR / f".{label}-{uuid.uuid4().hex}.tmp"
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        download.save_as(str(tmp))
+        try:
+            return tmp.read_text(encoding="utf-8", errors="replace"), ""
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    except (PWTimeoutError, PWError) as exc:
+        return "", f"{label} download failed: {str(exc)[:200]}"
+
+
+def _copy_button_text(page: Page, name: str) -> str:
+    btn = _visible_button(page, name)
+    if btn is None:
+        return ""
+    _clear_clipboard(page)
+    if _safe_click(btn, timeout_ms=4000):
+        return ""
+    text = ""
+    for _ in range(10):
+        page.wait_for_timeout(250)
+        text = _read_clipboard(page)
+        if text.strip():
+            break
+    return text
+
+
+def _capture_viewer(page: Page) -> tuple[str, str, str]:
+    """Shared My Notes viewer: (note markdown, transcript, detail)."""
+    detail = ""
+    _viewer_tab(page, "Notes")
+    note = ""
+    menu_btn = _visible_button(page, "Download", popup=True)
+    if menu_btn is not None and _safe_click(menu_btn, timeout_ms=4000) is None:
+        page.wait_for_timeout(600)
+        md = _menuitem_named(page, re.compile(r"markdown", re.I))
+        if md is not None:
+            note, detail = _download_text(page, md, "export")
+            note = _tidy_markdown(note)
+        _dismiss_menu(page)
+    if len(note) < 20:
+        if detail:
+            _log.warning("Markdown download failed (%s); using Copy summary.", detail)
+        note = _copy_button_text(page, "Copy summary").strip()
+
+    tab_err = _viewer_tab(page, "Transcript")
+    transcript = ""
+    t_err = ""
+    dl_btn = _visible_button(page, "Download", popup=False)
+    if dl_btn is not None:
+        transcript, t_err = _download_text(page, dl_btn, "transcript")
+        if t_err:
+            detail = t_err
+    else:
+        t_err = "transcript Download button not found"
+    copied = _copy_button_text(page, "Copy transcript")
+    if transcript.strip():
+        if copied.strip():
+            transcript = _to_local_times(transcript, copied)
+        else:
+            _log.info("Copy transcript was empty; transcript times stay in the owner's time zone.")
+    else:
+        transcript = copied
+        if not transcript.strip():
+            copy_err = (
+                "Copy transcript button not found"
+                if _visible_button(page, "Copy transcript") is None
+                else "Copy transcript left the clipboard empty"
+            )
+            _log.warning(
+                "Viewer transcript not captured: %s",
+                "; ".join(e for e in (tab_err, t_err, copy_err) if e),
+            )
+    _viewer_tab(page, "Notes")
+    return note, transcript, detail
+
+
+def download_transcript(page: Page, dest: Path) -> DownloadResult:
+    """Capture a note as one .md: the note + its transcript.
+
+    Kept name for sync.py compatibility. The note comes from Zoom's Export >
+    Markdown (Copy page content if that fails); then the transcript from the
+    'Download transcript' menu item (when available) is tidied and appended
+    under '## Transcript'.
     """
-    summary, s_status, s_detail = _capture_summary_text(page)
+    if _is_notes_viewer(page):
+        note, transcript, detail = _capture_viewer(page)
+        if not note.strip():
+            save_diagnostics(page, f"viewer-fail-{dest.stem[:40]}")
+            return DownloadResult(DownloadOutcome.RETRYABLE, error=detail or "note capture failed")
+        result = _write_text_download(dest, _compose_markdown(note, transcript))
+        result.has_transcript = bool(transcript.strip())
+        return result
+
+    summary, m_status, m_detail = _capture_markdown_export(page)
+    s_status, s_detail = "ok", ""
+    if not summary.strip():
+        if m_status == "failed":
+            _log.warning("Markdown export failed (%s); using Copy page content.", m_detail)
+        summary, s_status, s_detail = _capture_summary_text(page)
 
     if not summary.strip():
         # Fallback scrape of the open note body.
@@ -2351,9 +3306,10 @@ STATUS_RETRYABLE = "retryable"
 INDEX_VERSION = 2
 
 # Bumped whenever the saved note layout changes. Downloaded records below this
-# are re-queued once so they are regenerated with the newest layout (e.g. the
-# raw transcript appended at the bottom).
-CONTENT_VERSION = 2
+# are re-queued once so they are regenerated with the newest layout.
+#   2: raw transcript appended at the bottom
+#   3: note saved from Zoom's Export > Markdown; transcript tidied per turn
+CONTENT_VERSION = 3
 
 
 class IndexCorruptError(Exception):
@@ -2511,7 +3467,7 @@ class IndexStore:
             rec["status"] = STATUS_RETRYABLE
             rec["next_retry"] = ""
             rec["last_outcome"] = "requeued_pre_transcript"
-            rec["last_error"] = "requeued to append raw transcript"
+            rec["last_error"] = "requeued to regenerate in the current note layout"
             self.transcripts[key] = rec
             count += 1
         if count:
@@ -2582,7 +3538,13 @@ class IndexStore:
             alias_set.update(a for a in aliases if a and a != key)
         if existing_key and note_id != existing_key:
             alias_set.add(note_id)
-        # If we previously knew this under another hash only, keep it.
+        if status == STATUS_DOWNLOADED:
+            # A note that failed under one id (e.g. its h_ metadata id) and now
+            # succeeds under another must not keep a stale record that re-queues it.
+            for alias in list(alias_set):
+                stale = self.transcripts.pop(alias, None) if alias != key else None
+                if stale:
+                    alias_set.update(a for a in stale.get("aliases") or [] if a and a != key)
 
         attempts = int(prev.get("attempts") or 0)
         if status in (STATUS_NO_TRANSCRIPT, STATUS_RETRYABLE, STATUS_MISSING_FILE):
@@ -2657,11 +3619,28 @@ class IndexStore:
         rec["aliases"] = sorted(aliases)
         self.save()
 
-    def mark_scan(self, **fields: Any) -> None:
+    def mark_scan(self, *, scope: str = "", **fields: Any) -> None:
+        """Record scan progress. scope="" is the My Notes list (original layout);
+        other lists (e.g. "shared:Meeting summaries") keep their own state under
+        scan["sources"][scope] so one list's watermark never stops another's scan.
+        """
         scan = self._data.setdefault("scan", {})
         if not isinstance(scan, dict):
             scan = {}
             self._data["scan"] = scan
+        if scope:
+            sources = scan.setdefault("sources", {})
+            if not isinstance(sources, dict):
+                sources = {}
+                scan["sources"] = sources
+            target = sources.setdefault(scope, {})
+            if not isinstance(target, dict):
+                target = {}
+                sources[scope] = target
+            target.update(fields)
+            target["updated_at"] = _now_iso()
+            self.save()
+            return
         scan.update(fields)
         scan["updated_at"] = _now_iso()
         self.save()
@@ -2747,12 +3726,18 @@ class IndexStore:
             return []
         return sorted(set(orphans))
 
-    def get_scan(self) -> Dict[str, Any]:
+    def get_scan(self, scope: str = "") -> Dict[str, Any]:
         scan = self._data.get("scan") or {}
-        return scan if isinstance(scan, dict) else {}
+        if not isinstance(scan, dict):
+            return {}
+        if scope:
+            sources = scan.get("sources") or {}
+            sub = sources.get(scope) if isinstance(sources, dict) else None
+            return sub if isinstance(sub, dict) else {}
+        return scan
 
-    def watermark_ids(self) -> List[str]:
-        scan = self.get_scan()
+    def watermark_ids(self, scope: str = "") -> List[str]:
+        scan = self.get_scan(scope)
         ids = scan.get("watermark_ids") or []
         return [str(x) for x in ids] if isinstance(ids, list) else []
 
@@ -2934,6 +3919,7 @@ function buildEnv(settings, vaultPath, extra) {
     ZOOM_TRANSCRIPTS_DIR: transcripts,
     ZOOM_HEADLESS: settings.headless ? "1" : "0",
     ZOOM_LOG_TITLES: settings.logTitles ? "1" : "0",
+    ZOOM_INCLUDE_SHARED: settings.includeShared ? "1" : "0",
     PYTHONUNBUFFERED: "1"
   };
   if (channel && !env.ZOOM_BROWSER_CHANNEL) env.ZOOM_BROWSER_CHANNEL = channel;
@@ -3141,6 +4127,7 @@ function emptySettings() {
     autoSyncMinutes: 0,
     headless: true,
     logTitles: false,
+    includeShared: false,
     taskName: "ZoomNotesSync",
     lastSyncAt: "",
     lastExitCode: null,
@@ -3325,6 +4312,7 @@ function writeLocalEnvFiles(settings, vaultPath) {
 export ZOOM_TRANSCRIPTS_DIR=${shellQuotePosix(out)}
 export ZOOM_HEADLESS=\${ZOOM_HEADLESS:-1}
 export ZOOM_LOG_TITLES=\${ZOOM_LOG_TITLES:-0}
+export ZOOM_INCLUDE_SHARED=${settings.includeShared ? "1" : "0"}
 export ZOOM_BROWSER_CHANNEL=\${ZOOM_BROWSER_CHANNEL:-${channel}}
 export PYTHONUNBUFFERED=1
 `;
@@ -3332,6 +4320,7 @@ export PYTHONUNBUFFERED=1
 $env:ZOOM_TRANSCRIPTS_DIR = ${shellQuotePowerShell(out)}
 if (-not $env:ZOOM_HEADLESS) { $env:ZOOM_HEADLESS = '1' }
 if (-not $env:ZOOM_LOG_TITLES) { $env:ZOOM_LOG_TITLES = '0' }
+$env:ZOOM_INCLUDE_SHARED = '${settings.includeShared ? "1" : "0"}'
 if (-not $env:ZOOM_BROWSER_CHANNEL) { $env:ZOOM_BROWSER_CHANNEL = '${channel}' }
 $env:PYTHONUNBUFFERED = '1'
 `;
@@ -4127,6 +5116,7 @@ var DEFAULT_SETTINGS = {
   autoSyncMinutes: 0,
   headless: true,
   logTitles: false,
+  includeShared: false,
   taskName: "ZoomNotesSync",
   lastSyncAt: "",
   lastExitCode: null,
@@ -4217,6 +5207,22 @@ var ZoomMyNotesSyncPlugin = class extends import_obsidian.Plugin {
     await this.saveData(this.settings);
     this.rescheduleAutoSync();
     this.refreshStatusBar();
+  }
+  /**
+   * Rewrite the background job's env scripts after a setting it reads changes,
+   * so the scheduled sync matches "Sync now". Only when deploy already wrote them.
+   */
+  refreshScheduledEnv() {
+    try {
+      const root = resolveSyncRoot(this.settings);
+      if (!root || !looksLikeSyncRoot(root)) return;
+      const envSh = path7.join(root, "local-env.sh");
+      const envPs1 = path7.join(root, "local-env.ps1");
+      if (!isFile(envSh) && !isFile(envPs1)) return;
+      writeLocalEnvFiles(this.settings, this.vaultPath());
+    } catch (e) {
+      console.warn("Zoom MyNotes Sync: could not update background job settings", e);
+    }
   }
   vaultPath() {
     const adapter = this.app.vault.adapter;
@@ -4367,6 +5373,7 @@ var ZoomMyNotesSyncPlugin = class extends import_obsidian.Plugin {
     }
   }
 };
+var SHARED_DESC = "Also sync Zoom's Home > Shared with me list: meeting summaries and My Notes other people shared with you. Summaries shared by a host usually have no transcript, so only the summary is saved for those.";
 var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -4425,6 +5432,15 @@ var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
             control: {
               type: "toggle",
               key: "logTitles"
+            }
+          },
+          {
+            name: "Include notes shared with me",
+            desc: SHARED_DESC,
+            aliases: ["shared with me", "meeting summaries"],
+            control: {
+              type: "toggle",
+              key: "includeShared"
             }
           },
           {
@@ -4523,6 +5539,11 @@ var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
       case "logTitles":
         this.plugin.settings[k] = Boolean(value);
         break;
+      case "includeShared":
+        this.plugin.settings.includeShared = Boolean(value);
+        await this.plugin.saveSettings();
+        this.plugin.refreshScheduledEnv();
+        return;
       case "autoSyncMinutes": {
         const n = typeof value === "number" ? value : parseInt(String(value), 10);
         this.plugin.settings.autoSyncMinutes = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
@@ -4575,6 +5596,11 @@ var ZoomSyncSettingTab = class extends import_obsidian.PluginSettingTab {
     new import_obsidian.Setting(containerEl).setName("Log meeting titles").setDesc("Include titles in sync logs (off by default for privacy).").addToggle(
       (t) => t.setValue(this.plugin.settings.logTitles).onChange(async (v) => {
         await this.setControlValue("logTitles", v);
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Include notes shared with me").setDesc(SHARED_DESC).addToggle(
+      (t) => t.setValue(this.plugin.settings.includeShared).onChange(async (v) => {
+        await this.setControlValue("includeShared", v);
       })
     );
     new import_obsidian.Setting(containerEl).setName("Auto-sync while Obsidian is open").setDesc(
