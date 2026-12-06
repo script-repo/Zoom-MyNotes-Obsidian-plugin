@@ -122,6 +122,7 @@ Then enable the plugin in Obsidian and reload.
    - installs the bundled Python backend under `<vault>/<configDir>/zoom-mynotes-backend`
    - uses system Python if present, otherwise downloads a portable CPython
    - creates `.venv`, `pip install`s dependencies
+   - checks that `.venv` has a working pip (also on upgrades): runs `ensurepip` if it is missing, and if that fails moves the old venv to `.venv.bak-<timestamp>` and rebuilds it. On Debian/Ubuntu this may need `sudo apt install python3-venv`
    - installs Playwright browser bits (Edge on Windows, Chromium on macOS/Linux)
    - creates the vault transcripts folder (default `mynotes`)
    - registers a background job every 30 minutes (Task Scheduler / launchd / cron)

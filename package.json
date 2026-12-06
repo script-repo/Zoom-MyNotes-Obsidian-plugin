@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "node scripts/bundle-backend.mjs && node esbuild.config.mjs",
     "build": "node scripts/bundle-backend.mjs && tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "test": "node tests/env.test.mjs && node tests/venv-health.test.mjs",
+    "test:integration": "node tests/venv-health.integration.test.mjs",
     "install-vault": "npm run build && node scripts/install-vault.mjs"
   },
   "keywords": [

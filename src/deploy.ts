@@ -27,11 +27,13 @@ import {
   runSetupVenv,
   type RunResult,
 } from "./runner";
+import { ensureVenvPip, pipFixHint } from "./venvHealth";
 
 export type StepId =
   | "root"
   | "python"
   | "venv"
+  | "pip"
   | "deps"
   | "playwright"
   | "output"
@@ -72,6 +74,7 @@ export function initialSteps(): DeployStep[] {
     step("root", "Install Python backend"),
     step("python", "Locate or download Python"),
     step("venv", "Create .venv"),
+    step("pip", "Check pip in .venv (repair if missing)"),
     step("deps", "Install Python packages"),
     step("playwright", `Install Playwright browser (${platformLabel()})`),
     step("output", "Prepare transcripts folder"),
@@ -177,7 +180,14 @@ export async function runFullDeploy(ctx: DeployContext): Promise<DeployStep[]> {
       );
       venvPy = resolveVenvPython(root);
       if (r.code !== 0 || !venvPy) {
-        set("venv", "fail", summarizeResult(r));
+        const why = summarizeResult(r);
+        set(
+          "venv",
+          "fail",
+          /ensurepip|python3-venv/i.test(`${r.stdout}\n${r.stderr}`)
+            ? `${why}\n${pipFixHint(hostPlatform())}`
+            : why
+        );
         return steps;
       }
       set("venv", "ok", venvPy);
@@ -187,8 +197,46 @@ export async function runFullDeploy(ctx: DeployContext): Promise<DeployStep[]> {
     }
   }
 
-  ctx.settings.pythonPath = venvPy;
   ctx.settings.syncRoot = root;
+
+  // 3b. pip health. An existing .venv (older install, uv/--without-pip, or a
+  // Debian python3 without ensurepip) may have no pip; repair or rebuild it
+  // before we try to install packages.
+  set("pip", "running", "Checking pip in .venv…");
+  try {
+    const health = await ensureVenvPip({
+      root,
+      os: hostPlatform(),
+      log,
+      onStatus: (text) => set("pip", "running", text),
+      getBasePython: async () =>
+        (
+          await ensurePython(root, ctx.settings, ctx.vaultPath, log, {
+            skipVenv: true,
+          })
+        ).python,
+      run: async (command, args, opts) => {
+        const r = await runProcess({
+          kind: "custom",
+          settings: ctx.settings,
+          vaultPath: ctx.vaultPath,
+          command,
+          args,
+          cwd: opts.cwd,
+          timeoutMs: opts.timeoutMs,
+          onLine: log,
+        });
+        return { code: r.code, stdout: r.stdout, stderr: r.stderr };
+      },
+    });
+    venvPy = health.venvPython;
+    set("pip", "ok", health.detail);
+  } catch (e) {
+    set("pip", "fail", e instanceof Error ? e.message : String(e));
+    return steps;
+  }
+
+  ctx.settings.pythonPath = venvPy;
 
   // 4. pip install
   set("deps", "running", "pip install -r requirements.txt…");
