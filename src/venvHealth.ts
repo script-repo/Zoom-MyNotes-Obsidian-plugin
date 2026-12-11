@@ -88,6 +88,24 @@ const ENSUREPIP_TIMEOUT_MS = 5 * 60_000;
 const VENV_TIMEOUT_MS = 5 * 60_000;
 const UPGRADE_TIMEOUT_MS = 3 * 60_000;
 
+/** Oldest Python the backend runs on: Playwright 1.61+ needs 3.10. */
+export const MIN_PYTHON = { major: 3, minor: 10, label: "3.10" };
+
+/**
+ * The "X.Y" in text like pip's "pip 24.0 from … (python 3.9)" or a probe's
+ * "python 3.9", when that Python is older than MIN_PYTHON; "" otherwise
+ * (including when no version is found, so an unknown version is never rebuilt).
+ */
+export function oldPythonVersion(text: string): string {
+  const m = /python (\d+)\.(\d+)/i.exec(text || "");
+  if (!m) return "";
+  const [major, minor] = [Number(m[1]), Number(m[2])];
+  const old =
+    major < MIN_PYTHON.major ||
+    (major === MIN_PYTHON.major && minor < MIN_PYTHON.minor);
+  return old ? `${major}.${minor}` : "";
+}
+
 function osPath(os: VenvOs): typeof path.posix {
   return os === "win32" ? path.win32 : path.posix;
 }
@@ -149,7 +167,7 @@ export function pipFixHint(os: VenvOs): string {
       );
     default:
       return (
-        "Install a Python 3.11+ build that includes pip and the venv module, " +
+        `Install a Python ${MIN_PYTHON.label}+ build that includes pip and the venv module, ` +
         "then run Deploy again."
       );
   }
@@ -203,36 +221,42 @@ export async function ensureVenvPip(
   if (existing) {
     status("Checking pip in .venv…");
     const first = await probe(existing);
-    if (first.code === 0) {
+    const tooOld = first.code === 0 ? oldPythonVersion(first.stdout) : "";
+    if (first.code === 0 && !tooOld) {
       return {
         outcome: "ok",
         venvPython: existing,
         detail: `pip OK: ${first.stdout.trim().split(/\r?\n/)[0] ?? ""}`.trim(),
       };
     }
-    log(`pip probe failed (${tail(first) || `exit ${first.code}`})`);
-
-    status("pip missing in .venv — running ensurepip…");
-    const ep = await safeRun(
-      o.run,
-      existing,
-      ["-m", "ensurepip", "--upgrade"],
-      { cwd, timeoutMs: ENSUREPIP_TIMEOUT_MS }
-    );
-    if (ep.code === 0) {
-      const again = await probe(existing);
-      if (again.code === 0) {
-        const up = await upgradePip(o, existing, cwd);
-        return {
-          outcome: "repaired",
-          venvPython: existing,
-          detail:
-            `Repaired existing .venv with ensurepip. ${up}`.trim(),
-        };
-      }
-      log(`pip still missing after ensurepip (${tail(again)})`);
+    if (tooOld) {
+      // e.g. a venv built on macOS's Python 3.9 before Deploy checked versions.
+      log(`.venv runs Python ${tooOld}; needs ${MIN_PYTHON.label}+. Rebuilding it.`);
     } else {
-      log(`ensurepip failed (${tail(ep) || `exit ${ep.code}`})`);
+      log(`pip probe failed (${tail(first) || `exit ${first.code}`})`);
+
+      status("pip missing in .venv — running ensurepip…");
+      const ep = await safeRun(
+        o.run,
+        existing,
+        ["-m", "ensurepip", "--upgrade"],
+        { cwd, timeoutMs: ENSUREPIP_TIMEOUT_MS }
+      );
+      if (ep.code === 0) {
+        const again = await probe(existing);
+        if (again.code === 0 && !oldPythonVersion(again.stdout)) {
+          const up = await upgradePip(o, existing, cwd);
+          return {
+            outcome: "repaired",
+            venvPython: existing,
+            detail:
+              `Repaired existing .venv with ensurepip. ${up}`.trim(),
+          };
+        }
+        log(`pip still missing after ensurepip (${tail(again)})`);
+      } else {
+        log(`ensurepip failed (${tail(ep) || `exit ${ep.code}`})`);
+      }
     }
   } else {
     log("No interpreter found in .venv; building a fresh one.");
@@ -306,6 +330,13 @@ export async function ensureVenvPip(
   if (check.code !== 0) {
     throw new VenvPipError(
       `A rebuilt .venv still has no pip (${tail(check) || `exit ${check.code}`}). ` +
+        `${pipFixHint(o.os)}${restore()}`
+    );
+  }
+  const stillOld = oldPythonVersion(check.stdout);
+  if (stillOld) {
+    throw new VenvPipError(
+      `${base} is Python ${stillOld}; the backend needs ${MIN_PYTHON.label}+. ` +
         `${pipFixHint(o.os)}${restore()}`
     );
   }

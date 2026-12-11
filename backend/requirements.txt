@@ -1,1 +1,3 @@
+# Playwright 1.65 needs Python 3.10+. Deploy picks an installed 3.10+ or downloads
+# Python 3.12; it never uses macOS's built-in 3.9.
 playwright==1.65.2
