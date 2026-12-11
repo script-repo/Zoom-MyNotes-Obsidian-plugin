@@ -20,9 +20,11 @@ const { ensureVenvPip, findVenvPython, venvDirFor } = createRequire(import.meta.
 
 const osName = process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
 const candidates = osName === "win32" ? ["python", "py", "python3"] : ["python3", "python"];
-const base = candidates.find((c) => spawnSync(c, ["-c", "import venv, ensurepip"], { shell: false }).status === 0);
+// Deploy never builds the venv on Python < 3.10 (see MIN_PYTHON), so neither do we.
+const probe = "import sys, venv, ensurepip; assert sys.version_info >= (3, 10)";
+const base = candidates.find((c) => spawnSync(c, ["-c", probe], { shell: false }).status === 0);
 if (!base) {
-  console.log("SKIP: no python with venv+ensurepip on PATH");
+  console.log("SKIP: no Python 3.10+ with venv+ensurepip on PATH");
   process.exit(0);
 }
 

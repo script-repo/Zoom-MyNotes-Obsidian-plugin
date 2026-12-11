@@ -1,12 +1,14 @@
 import * as fs from "fs";
 import * as http from "http";
 import * as https from "https";
+import * as os from "os";
 import * as path from "path";
 import { BACKEND_FILES } from "./backendBundle.generated";
 import { hostPlatform, venvPythonCandidates } from "./platform";
 import { isFile, looksLikeSyncRoot, pathExists } from "./paths";
 import { runProcess } from "./runner";
 import type { ZoomSyncSettings } from "./settings";
+import { MIN_PYTHON, oldPythonVersion } from "./venvHealth";
 
 /** Runtime backend lives under the vault config dir so plugin updates don't wipe it. */
 export function defaultBackendRoot(
@@ -73,7 +75,10 @@ async function tryPythonCmd(
       settings: emptySettings(),
       vaultPath: process.cwd(),
       command: cmd,
-      args: ["-c", "import sys; print(sys.executable)"],
+      args: [
+        "-c",
+        "import sys; print('python %d.%d' % sys.version_info[:2]); print(sys.executable)",
+      ],
       cwd: process.cwd(),
       timeoutMs: 15_000,
       onLine: onLog ? (l) => onLog(l) : undefined,
@@ -83,6 +88,11 @@ async function tryPythonCmd(
       .split(/\r?\n/)
       .filter(Boolean)
       .pop();
+    const old = oldPythonVersion(result.stdout || "");
+    if (result.code === 0 && line && old) {
+      onLog?.(`Skipping ${line}: Python ${old}, needs ${MIN_PYTHON.label}+`);
+      return null;
+    }
     if (result.code === 0 && line) return line;
   } catch {
     /* next */
@@ -90,7 +100,12 @@ async function tryPythonCmd(
   return null;
 }
 
-/** Find any usable system / package-manager Python. */
+/**
+ * Find a system / package-manager Python that is new enough (MIN_PYTHON).
+ * Obsidian started from the Dock or Finder gets PATH=/usr/bin:/bin:/usr/sbin:/sbin,
+ * not the user's shell PATH, so bare "python3" is macOS's 3.9 even when pyenv,
+ * Homebrew or python.org Python is installed: those are also tried by full path.
+ */
 export async function findSystemPython(
   onLog?: (s: string) => void
 ): Promise<string | null> {
@@ -100,8 +115,14 @@ export async function findSystemPython(
       : [
           "python3",
           "python",
+          "python3.13",
+          "python3.12",
+          "python3.11",
+          "python3.10",
           "/opt/homebrew/bin/python3",
           "/usr/local/bin/python3",
+          path.join(os.homedir(), ".pyenv", "shims", "python3"),
+          "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
           "/usr/bin/python3",
         ];
   for (const cmd of candidates) {
@@ -254,7 +275,8 @@ export async function ensurePython(
   if (
     settings.pythonPath &&
     pathExists(settings.pythonPath) &&
-    !(opts.skipVenv && isInsideDir(settings.pythonPath, path.join(backendRoot, ".venv")))
+    !(opts.skipVenv && isInsideDir(settings.pythonPath, path.join(backendRoot, ".venv"))) &&
+    (await tryPythonCmd(settings.pythonPath, onLog))
   ) {
     return { python: settings.pythonPath, source: "system" };
   }
@@ -270,7 +292,7 @@ export async function ensurePython(
   const asset = portablePythonAsset();
   if (!asset) {
     throw new Error(
-      `No system Python found and no portable build for ${process.platform}/${process.arch}. Install Python 3.11+ and retry.`
+      `No system Python found and no portable build for ${process.platform}/${process.arch}. Install Python ${MIN_PYTHON.label}+ and retry.`
     );
   }
 

@@ -74,7 +74,7 @@ export function initialSteps(): DeployStep[] {
     step("root", "Install Python backend"),
     step("python", "Locate or download Python"),
     step("venv", "Create .venv"),
-    step("pip", "Check pip in .venv (repair if missing)"),
+    step("pip", "Check .venv (Python 3.10+ with pip; rebuild if not)"),
     step("deps", "Install Python packages"),
     step("playwright", `Install Playwright browser (${platformLabel()})`),
     step("output", "Prepare transcripts folder"),

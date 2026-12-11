@@ -25,6 +25,7 @@ const {
   backupStamp,
   pipFixHint,
   VenvPipError,
+  oldPythonVersion,
 } = createRequire(import.meta.url)(out);
 
 const ROOTS = {
@@ -320,6 +321,57 @@ await test("no base python available: error, existing venv left in place", async
   );
   assert.ok(vfs.exists(py), "venv not moved");
 });
+
+// ---- Python version gate (Playwright 1.61+ needs 3.10) ---------------------
+await test("old Python versions are recognized from pip and probe output", () => {
+  assert.equal(oldPythonVersion("pip 24.0 from /x/pip (python 3.9)"), "3.9");
+  assert.equal(oldPythonVersion("python 2.7\n/usr/bin/python"), "2.7");
+  assert.equal(oldPythonVersion("pip 24.0 from /x/pip (python 3.10)"), "", "3.10 is new enough");
+  assert.equal(oldPythonVersion("python 3.12\n/opt/homebrew/bin/python3"), "");
+  assert.equal(oldPythonVersion("python 4.0"), "");
+  assert.equal(oldPythonVersion("pip 24.0"), "", "unknown version is never treated as old");
+});
+
+for (const osName of ["win32", "darwin", "linux"]) {
+  const root = ROOTS[osName];
+  const venv = venvDirFor(root, osName);
+  const [venvPy] = venvPythonPathsFor(venv, osName);
+
+  await test(`[${osName}] venv on Python 3.9 is rebuilt even though pip works`, async () => {
+    const vfs = fakeFs(osName, [venvPy]);
+    let rebuilt = false;
+    const { run, calls } = mockRunner(({ command, args }) => {
+      if (isPipProbe(args)) return { code: 0, stdout: `pip 24.0 from /x/pip (python ${rebuilt ? "3.12" : "3.9"})` };
+      if (isVenv(args)) {
+        assert.equal(command, BASE[osName]);
+        rebuilt = true;
+        vfs.files.add(venvPy);
+        return { code: 0 };
+      }
+      if (isUpgrade(args)) return { code: 0 };
+      return { code: 99 };
+    });
+    const r = await ensureVenvPip({ root, os: osName, run, fs: vfs, now: FIXED_NOW, getBasePython: async () => BASE[osName] });
+    assert.equal(r.outcome, "recreated");
+    assert.equal(r.backupDir, `${venv}.bak-${STAMP}`);
+    assert.ok(!calls.some((c) => isEnsurepip(c.args)), "no pip repair: pip was fine, Python was old");
+  });
+
+  await test(`[${osName}] rebuild with a base Python that is still too old fails and restores the venv`, async () => {
+    const marker = venv + (osName === "win32" ? "\\marker.txt" : "/marker.txt");
+    const vfs = fakeFs(osName, [venvPy, marker]);
+    const { run } = mockRunner(({ args }) => {
+      if (isPipProbe(args)) return { code: 0, stdout: "pip 21.2 from /x/pip (python 3.9)" };
+      if (isVenv(args)) { vfs.files.add(venvPy); return { code: 0 }; }
+      return { code: 99 };
+    });
+    await assert.rejects(
+      ensureVenvPip({ root, os: osName, run, fs: vfs, now: FIXED_NOW, getBasePython: async () => BASE[osName] }),
+      (e) => e instanceof VenvPipError && /Python 3\.9; the backend needs 3\.10\+/.test(e.message) && /restored/.test(e.message)
+    );
+    assert.ok(vfs.exists(marker), "original venv put back");
+  });
+}
 
 await test("status callback reports each phase (setup-step UI text)", async () => {
   const root = ROOTS.linux, venv = venvDirFor(root, "linux"), py = `${venv}/bin/python3`;

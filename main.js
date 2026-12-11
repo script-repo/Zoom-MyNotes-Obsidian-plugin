@@ -172,10 +172,11 @@ function readTail(filePath, maxBytes = 6e3) {
 }
 
 // src/provision.ts
-var fs3 = __toESM(require("fs"));
+var fs4 = __toESM(require("fs"));
 var http = __toESM(require("http"));
 var https = __toESM(require("https"));
-var path4 = __toESM(require("path"));
+var os = __toESM(require("os"));
+var path5 = __toESM(require("path"));
 
 // src/backendBundle.generated.ts
 var BACKEND_FILES = {
@@ -2841,7 +2842,7 @@ def apply_user_only_acls(paths: Iterable[Path]) -> None:
         except Exception as exc:  # noqa: BLE001
             log.warning("Could not apply ACLs to %s: %s", path, exc)
 `,
-  "requirements.txt": "playwright==1.65.2\n",
+  "requirements.txt": "# Playwright 1.65 needs Python 3.10+. Deploy picks an installed 3.10+ or downloads\n# Python 3.12; it never uses macOS's built-in 3.9.\nplaywright==1.65.2\n",
   "scripts/register-task.ps1": '# Register the Zoom Notes sync scheduled task (every 30 minutes, logged-on only).\n# Run from an elevated or same-user PowerShell session:\n#   powershell -NoProfile -File .\\scripts\\register-task.ps1\n\n$ErrorActionPreference = "Stop"\n\n$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)\n# The Obsidian plugin (schedule.ts) generates the runner as run-sync.ps1.\n# Accept the legacy name run.ps1 as a fallback for older deployments.\n$RunPs1 = Join-Path $Root "run-sync.ps1"\nif (-not (Test-Path -LiteralPath $RunPs1)) {\n    $Legacy = Join-Path $Root "run.ps1"\n    if (Test-Path -LiteralPath $Legacy) {\n        $RunPs1 = $Legacy\n    } else {\n        throw "runner not found at $RunPs1 (or run.ps1)"\n    }\n}\n\n$TaskName = if ($env:ZOOM_TASK_NAME) { $env:ZOOM_TASK_NAME } else { "ZoomNotesSync" }\n$PsExe = Join-Path $env:SystemRoot "System32\\WindowsPowerShell\\v1.0\\powershell.exe"\n$Arg = "-NoProfile -ExecutionPolicy Bypass -File `"$RunPs1`""\n\n$Action = New-ScheduledTaskAction -Execute $PsExe -Argument $Arg -WorkingDirectory $Root\n$Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes(1) `\n    -RepetitionInterval (New-TimeSpan -Minutes 30) `\n    -RepetitionDuration (New-TimeSpan -Days 3650)\n$Settings = New-ScheduledTaskSettingsSet `\n    -MultipleInstances IgnoreNew `\n    -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `\n    -StartWhenAvailable `\n    -AllowStartIfOnBatteries `\n    -DontStopIfGoingOnBatteries\n# Interactive / logged-on user required for SSO re-auth UI.\n$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited\n\nRegister-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger `\n    -Settings $Settings -Principal $Principal -Force | Out-Null\n\nWrite-Host "Registered task \'$TaskName\'."\nWrite-Host "  Action: $PsExe $Arg"\nWrite-Host "  Manage: Get-ScheduledTask -TaskName $TaskName"\nWrite-Host "  Run now: Start-ScheduledTask -TaskName $TaskName"\nWrite-Host "  Remove: Unregister-ScheduledTask -TaskName $TaskName -Confirm:`$false"\n',
   "scripts/check.ps1": '# Local quality gate: unit tests (+ ruff if installed).\n$ErrorActionPreference = "Stop"\n$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)\nSet-Location -LiteralPath $Root\n\n$Py = Join-Path $Root ".venv\\Scripts\\python.exe"\nif (-not (Test-Path -LiteralPath $Py)) { $Py = "python" }\n\nWrite-Host "== pytest =="\n& $Py -m pytest\nif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n\n$Ruff = Join-Path $Root ".venv\\Scripts\\ruff.exe"\nif (Test-Path -LiteralPath $Ruff) {\n    Write-Host "== ruff check =="\n    & $Ruff check .\n    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n} else {\n    Write-Host "ruff not installed (optional): pip install ruff"\n}\n\nWrite-Host "OK"\nexit 0\n'
 };
@@ -3108,17 +3109,231 @@ function exitLabel(code) {
   return `exit ${code}`;
 }
 
+// src/venvHealth.ts
+var fs3 = __toESM(require("fs"));
+var path4 = __toESM(require("path"));
+var nodeVenvFs = {
+  exists: (p) => {
+    try {
+      return !!p && fs3.existsSync(p);
+    } catch {
+      return false;
+    }
+  },
+  rename: (from, to) => fs3.renameSync(from, to),
+  removeDir: (p) => fs3.rmSync(p, { recursive: true, force: true })
+};
+var VenvPipError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "VenvPipError";
+  }
+};
+var PROBE_TIMEOUT_MS = 6e4;
+var ENSUREPIP_TIMEOUT_MS = 5 * 6e4;
+var VENV_TIMEOUT_MS = 5 * 6e4;
+var UPGRADE_TIMEOUT_MS = 3 * 6e4;
+var MIN_PYTHON = { major: 3, minor: 10, label: "3.10" };
+function oldPythonVersion(text) {
+  const m = /python (\d+)\.(\d+)/i.exec(text || "");
+  if (!m) return "";
+  const [major, minor] = [Number(m[1]), Number(m[2])];
+  const old = major < MIN_PYTHON.major || major === MIN_PYTHON.major && minor < MIN_PYTHON.minor;
+  return old ? `${major}.${minor}` : "";
+}
+function osPath(os2) {
+  return os2 === "win32" ? path4.win32 : path4.posix;
+}
+function venvDirFor(root, os2) {
+  return osPath(os2).join(root, ".venv");
+}
+function venvPythonPathsFor(venvDir, os2) {
+  const p = osPath(os2);
+  return os2 === "win32" ? [p.join(venvDir, "Scripts", "python.exe")] : [p.join(venvDir, "bin", "python3"), p.join(venvDir, "bin", "python")];
+}
+function findVenvPython(venvDir, os2, vfs = nodeVenvFs) {
+  for (const c of venvPythonPathsFor(venvDir, os2)) {
+    if (vfs.exists(c)) return c;
+  }
+  return null;
+}
+function backupStamp(d) {
+  const z = (n, w = 2) => String(n).padStart(w, "0");
+  return `${z(d.getFullYear(), 4)}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`;
+}
+function pipFixHint(os2) {
+  switch (os2) {
+    case "win32":
+      return "Install Python from https://www.python.org/downloads/windows/ with the official installer (it includes pip; keep \u201Cpip\u201D ticked under Optional Features), then run Deploy again.";
+    case "darwin":
+      return "Install Python from https://www.python.org/downloads/macos/ or with `brew install python` (both include pip), then run Deploy again.";
+    case "linux":
+      return "Debian/Ubuntu: `sudo apt install python3-venv python3-pip` (for a versioned Python use e.g. python3.12-venv). Fedora/RHEL: `sudo dnf install python3-pip`. Then run Deploy again.";
+    default:
+      return `Install a Python ${MIN_PYTHON.label}+ build that includes pip and the venv module, then run Deploy again.`;
+  }
+}
+function tail(r, max = 300) {
+  const t = (r.stderr || r.stdout || "").trim();
+  return t.length > max ? t.slice(-max) : t;
+}
+async function safeRun(run, command, args, opts) {
+  try {
+    return await run(command, args, opts);
+  } catch (e) {
+    return {
+      code: null,
+      stdout: "",
+      stderr: e instanceof Error ? e.message : String(e)
+    };
+  }
+}
+async function ensureVenvPip(o) {
+  const vfs = o.fs ?? nodeVenvFs;
+  const log = o.log ?? (() => {
+  });
+  const status = o.onStatus ?? (() => {
+  });
+  const venvDir = venvDirFor(o.root, o.os);
+  const cwd = o.root;
+  const probe = async (py) => safeRun(o.run, py, ["-m", "pip", "--version"], {
+    cwd,
+    timeoutMs: PROBE_TIMEOUT_MS
+  });
+  const existing = findVenvPython(venvDir, o.os, vfs);
+  if (existing) {
+    status("Checking pip in .venv\u2026");
+    const first = await probe(existing);
+    const tooOld = first.code === 0 ? oldPythonVersion(first.stdout) : "";
+    if (first.code === 0 && !tooOld) {
+      return {
+        outcome: "ok",
+        venvPython: existing,
+        detail: `pip OK: ${first.stdout.trim().split(/\r?\n/)[0] ?? ""}`.trim()
+      };
+    }
+    if (tooOld) {
+      log(`.venv runs Python ${tooOld}; needs ${MIN_PYTHON.label}+. Rebuilding it.`);
+    } else {
+      log(`pip probe failed (${tail(first) || `exit ${first.code}`})`);
+      status("pip missing in .venv \u2014 running ensurepip\u2026");
+      const ep = await safeRun(
+        o.run,
+        existing,
+        ["-m", "ensurepip", "--upgrade"],
+        { cwd, timeoutMs: ENSUREPIP_TIMEOUT_MS }
+      );
+      if (ep.code === 0) {
+        const again = await probe(existing);
+        if (again.code === 0 && !oldPythonVersion(again.stdout)) {
+          const up2 = await upgradePip(o, existing, cwd);
+          return {
+            outcome: "repaired",
+            venvPython: existing,
+            detail: `Repaired existing .venv with ensurepip. ${up2}`.trim()
+          };
+        }
+        log(`pip still missing after ensurepip (${tail(again)})`);
+      } else {
+        log(`ensurepip failed (${tail(ep) || `exit ${ep.code}`})`);
+      }
+    }
+  } else {
+    log("No interpreter found in .venv; building a fresh one.");
+  }
+  status("Recreating .venv with system Python\u2026");
+  let base;
+  try {
+    base = await o.getBasePython();
+  } catch (e) {
+    throw new VenvPipError(
+      `.venv has no working pip and no base Python was found to rebuild it (${e instanceof Error ? e.message : String(e)}). ${pipFixHint(o.os)}`
+    );
+  }
+  let backupDir;
+  if (vfs.exists(venvDir)) {
+    backupDir = `${venvDir}.bak-${backupStamp((o.now ?? (() => /* @__PURE__ */ new Date()))())}`;
+    try {
+      vfs.rename(venvDir, backupDir);
+    } catch (e) {
+      throw new VenvPipError(
+        `Could not move the broken .venv aside (${e instanceof Error ? e.message : String(e)}). Close anything using ${venvDir} and run Deploy again.`
+      );
+    }
+    log(`Moved old .venv to ${backupDir}`);
+  }
+  const restore = () => {
+    try {
+      if (vfs.exists(venvDir)) vfs.removeDir(venvDir);
+      if (backupDir) vfs.rename(backupDir, venvDir);
+      return backupDir ? " The previous .venv was restored." : "";
+    } catch (e) {
+      return ` Could not restore the previous .venv from ${backupDir}: ${e instanceof Error ? e.message : String(e)}.`;
+    }
+  };
+  const created = await safeRun(o.run, base, ["-m", "venv", venvDir], {
+    cwd,
+    timeoutMs: VENV_TIMEOUT_MS
+  });
+  const newPy = created.code === 0 ? findVenvPython(venvDir, o.os, vfs) : null;
+  if (!newPy) {
+    const why = created.code === 0 ? `venv created but no interpreter found inside ${venvDir}` : `\`${base} -m venv\` failed: ${tail(created) || `exit ${created.code}`}`;
+    throw new VenvPipError(
+      `Could not rebuild .venv. ${why}. ${pipFixHint(o.os)}${restore()}`
+    );
+  }
+  let check = await probe(newPy);
+  if (check.code !== 0) {
+    status("New .venv has no pip \u2014 running ensurepip\u2026");
+    await safeRun(o.run, newPy, ["-m", "ensurepip", "--upgrade"], {
+      cwd,
+      timeoutMs: ENSUREPIP_TIMEOUT_MS
+    });
+    check = await probe(newPy);
+  }
+  if (check.code !== 0) {
+    throw new VenvPipError(
+      `A rebuilt .venv still has no pip (${tail(check) || `exit ${check.code}`}). ${pipFixHint(o.os)}${restore()}`
+    );
+  }
+  const stillOld = oldPythonVersion(check.stdout);
+  if (stillOld) {
+    throw new VenvPipError(
+      `${base} is Python ${stillOld}; the backend needs ${MIN_PYTHON.label}+. ${pipFixHint(o.os)}${restore()}`
+    );
+  }
+  const up = await upgradePip(o, newPy, cwd);
+  return {
+    outcome: "recreated",
+    venvPython: newPy,
+    backupDir,
+    detail: `Recreated .venv with ${base}.` + (backupDir ? ` Old venv kept at ${backupDir}.` : "") + ` ${up}`
+  };
+}
+async function upgradePip(o, py, cwd) {
+  o.onStatus?.("Upgrading pip\u2026");
+  const r = await safeRun(
+    o.run,
+    py,
+    ["-m", "pip", "install", "--upgrade", "pip"],
+    { cwd, timeoutMs: UPGRADE_TIMEOUT_MS }
+  );
+  if (r.code === 0) return "pip upgraded.";
+  o.log?.(`pip self-upgrade skipped (${tail(r) || `exit ${r.code}`})`);
+  return "pip upgrade skipped (continuing).";
+}
+
 // src/provision.ts
 function defaultBackendRoot(vaultPath, configDir) {
-  return path4.join(vaultPath, configDir, "zoom-mynotes-backend");
+  return path5.join(vaultPath, configDir, "zoom-mynotes-backend");
 }
 function writeBundledBackend(destRoot) {
   const written = [];
-  fs3.mkdirSync(destRoot, { recursive: true });
+  fs4.mkdirSync(destRoot, { recursive: true });
   for (const [rel, content] of Object.entries(BACKEND_FILES)) {
-    const full = path4.join(destRoot, ...rel.split("/"));
-    fs3.mkdirSync(path4.dirname(full), { recursive: true });
-    fs3.writeFileSync(full, content, "utf8");
+    const full = path5.join(destRoot, ...rel.split("/"));
+    fs4.mkdirSync(path5.dirname(full), { recursive: true });
+    fs4.writeFileSync(full, content, "utf8");
     written.push(rel);
   }
   return written;
@@ -3154,12 +3369,20 @@ async function tryPythonCmd(cmd, onLog) {
       settings: emptySettings(),
       vaultPath: process.cwd(),
       command: cmd,
-      args: ["-c", "import sys; print(sys.executable)"],
+      args: [
+        "-c",
+        "import sys; print('python %d.%d' % sys.version_info[:2]); print(sys.executable)"
+      ],
       cwd: process.cwd(),
       timeoutMs: 15e3,
       onLine: onLog ? (l) => onLog(l) : void 0
     });
     const line = (result.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop();
+    const old = oldPythonVersion(result.stdout || "");
+    if (result.code === 0 && line && old) {
+      onLog?.(`Skipping ${line}: Python ${old}, needs ${MIN_PYTHON.label}+`);
+      return null;
+    }
     if (result.code === 0 && line) return line;
   } catch {
   }
@@ -3169,8 +3392,14 @@ async function findSystemPython(onLog) {
   const candidates = hostPlatform() === "win32" ? ["py", "python", "python3"] : [
     "python3",
     "python",
+    "python3.13",
+    "python3.12",
+    "python3.11",
+    "python3.10",
     "/opt/homebrew/bin/python3",
     "/usr/local/bin/python3",
+    path5.join(os.homedir(), ".pyenv", "shims", "python3"),
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
     "/usr/bin/python3"
   ];
   for (const cmd of candidates) {
@@ -3180,17 +3409,17 @@ async function findSystemPython(onLog) {
   return null;
 }
 function isInsideDir(child, dir) {
-  const rel = path4.relative(path4.resolve(dir), path4.resolve(child));
-  return rel !== "" && !rel.startsWith("..") && !path4.isAbsolute(rel);
+  const rel = path5.relative(path5.resolve(dir), path5.resolve(child));
+  return rel !== "" && !rel.startsWith("..") && !path5.isAbsolute(rel);
 }
 function portablePythonBinary(pythonRoot) {
   const candidates = hostPlatform() === "win32" ? [
-    path4.join(pythonRoot, "python.exe"),
-    path4.join(pythonRoot, "python", "python.exe")
+    path5.join(pythonRoot, "python.exe"),
+    path5.join(pythonRoot, "python", "python.exe")
   ] : [
-    path4.join(pythonRoot, "bin", "python3"),
-    path4.join(pythonRoot, "python", "bin", "python3"),
-    path4.join(pythonRoot, "bin", "python")
+    path5.join(pythonRoot, "bin", "python3"),
+    path5.join(pythonRoot, "python", "bin", "python3"),
+    path5.join(pythonRoot, "bin", "python")
   ];
   for (const c of candidates) {
     if (isFile(c) || pathExists(c)) return c;
@@ -3238,8 +3467,8 @@ function downloadToFile(url, dest) {
           reject(new Error(`Download failed HTTP ${code} for ${current}`));
           return;
         }
-        fs3.mkdirSync(path4.dirname(dest), { recursive: true });
-        const out = fs3.createWriteStream(dest);
+        fs4.mkdirSync(path5.dirname(dest), { recursive: true });
+        const out = fs4.createWriteStream(dest);
         res.pipe(out);
         out.on("finish", () => out.close(() => resolve3()));
         out.on("error", reject);
@@ -3250,7 +3479,7 @@ function downloadToFile(url, dest) {
   });
 }
 async function extractTarGz(archive, destDir, settings, vaultPath, onLog) {
-  fs3.mkdirSync(destDir, { recursive: true });
+  fs4.mkdirSync(destDir, { recursive: true });
   const tar = hostPlatform() === "win32" ? "tar.exe" : "tar";
   const result = await runProcess({
     kind: "custom",
@@ -3276,26 +3505,26 @@ async function ensurePython(backendRoot, settings, vaultPath, onLog, opts = {}) 
       }
     }
   }
-  if (settings.pythonPath && pathExists(settings.pythonPath) && !(opts.skipVenv && isInsideDir(settings.pythonPath, path4.join(backendRoot, ".venv")))) {
+  if (settings.pythonPath && pathExists(settings.pythonPath) && !(opts.skipVenv && isInsideDir(settings.pythonPath, path5.join(backendRoot, ".venv"))) && await tryPythonCmd(settings.pythonPath, onLog)) {
     return { python: settings.pythonPath, source: "system" };
   }
   const system = await findSystemPython(onLog);
   if (system) return { python: system, source: "system" };
-  const portableRoot = path4.join(backendRoot, ".python");
+  const portableRoot = path5.join(backendRoot, ".python");
   const existing = portablePythonBinary(portableRoot);
   if (existing) return { python: existing, source: "portable" };
   const asset = portablePythonAsset();
   if (!asset) {
     throw new Error(
-      `No system Python found and no portable build for ${process.platform}/${process.arch}. Install Python 3.11+ and retry.`
+      `No system Python found and no portable build for ${process.platform}/${process.arch}. Install Python ${MIN_PYTHON.label}+ and retry.`
     );
   }
   onLog?.(`Downloading portable Python: ${asset.name}`);
-  const archive = path4.join(backendRoot, ".cache", asset.name);
+  const archive = path5.join(backendRoot, ".cache", asset.name);
   await downloadToFile(asset.url, archive);
   onLog?.("Extracting portable Python\u2026");
-  fs3.rmSync(portableRoot, { recursive: true, force: true });
-  fs3.mkdirSync(portableRoot, { recursive: true });
+  fs4.rmSync(portableRoot, { recursive: true, force: true });
+  fs4.mkdirSync(portableRoot, { recursive: true });
   await extractTarGz(archive, portableRoot, settings, vaultPath, onLog);
   const bin = portablePythonBinary(portableRoot);
   if (!bin) {
@@ -3307,8 +3536,8 @@ async function ensurePython(backendRoot, settings, vaultPath, onLog, opts = {}) 
 }
 
 // src/schedule.ts
-var fs4 = __toESM(require("fs"));
-var path5 = __toESM(require("path"));
+var fs5 = __toESM(require("fs"));
+var path6 = __toESM(require("path"));
 var CRON_BEGIN = "# BEGIN zoom-mynotes-sync";
 var CRON_END = "# END zoom-mynotes-sync";
 function writeLocalEnvFiles(settings, vaultPath) {
@@ -3316,11 +3545,11 @@ function writeLocalEnvFiles(settings, vaultPath) {
   const out = resolveTranscriptsDir(settings, vaultPath);
   const py = resolvePython(settings);
   const channel = defaultBrowserChannel();
-  const syncPy = path5.join(root, "sync.py");
-  const envSh = path5.join(root, "local-env.sh");
-  const envPs1 = path5.join(root, "local-env.ps1");
-  const runSh = path5.join(root, "run-sync.sh");
-  const runPs1 = path5.join(root, "run-sync.ps1");
+  const syncPy = path6.join(root, "sync.py");
+  const envSh = path6.join(root, "local-env.sh");
+  const envPs1 = path6.join(root, "local-env.ps1");
+  const runSh = path6.join(root, "run-sync.sh");
+  const runPs1 = path6.join(root, "run-sync.ps1");
   const shBody = `# Generated by Zoom MyNotes Sync Obsidian plugin \u2014 do not commit secrets.
 export ZOOM_TRANSCRIPTS_DIR=${shellQuotePosix(out)}
 export ZOOM_HEADLESS=\${ZOOM_HEADLESS:-1}
@@ -3350,20 +3579,20 @@ Set-Location -LiteralPath $Root
 & ${shellQuotePowerShell(py)} ${shellQuotePowerShell(syncPy)}
 exit $LASTEXITCODE
 `;
-  fs4.writeFileSync(envSh, shBody, "utf8");
-  fs4.writeFileSync(envPs1, psBody, "utf8");
-  fs4.writeFileSync(runSh, runShBody, { encoding: "utf8", mode: 493 });
-  fs4.writeFileSync(runPs1, runPsBody, "utf8");
+  fs5.writeFileSync(envSh, shBody, "utf8");
+  fs5.writeFileSync(envPs1, psBody, "utf8");
+  fs5.writeFileSync(runSh, runShBody, { encoding: "utf8", mode: 493 });
+  fs5.writeFileSync(runPs1, runPsBody, "utf8");
   try {
-    fs4.chmodSync(runSh, 493);
-    fs4.chmodSync(envSh, 420);
+    fs5.chmodSync(runSh, 493);
+    fs5.chmodSync(envSh, 420);
   } catch {
   }
   return { envSh, envPs1, runSh, runPs1 };
 }
 async function registerWindows(ctx, runPs1) {
   const root = resolveSyncRoot(ctx.settings);
-  const script = path5.join(root, "scripts", "register-task.ps1");
+  const script = path6.join(root, "scripts", "register-task.ps1");
   const ps = "powershell.exe";
   if (isFile(script)) {
     return runProcess({
@@ -3410,12 +3639,12 @@ async function registerDarwin(ctx, runSh) {
   const name = sanitizeJobName(ctx.settings.taskName);
   const label = `com.zoom-mynotes-sync.${name}`;
   const root = resolveSyncRoot(ctx.settings);
-  const agentsDir = path5.join(root, "launchd");
-  fs4.mkdirSync(agentsDir, { recursive: true });
-  const plistPath = path5.join(agentsDir, `${label}.plist`);
-  const logOut = path5.join(root, "logs", "launchd-stdout.log");
-  const logErr = path5.join(root, "logs", "launchd-stderr.log");
-  fs4.mkdirSync(path5.join(root, "logs"), { recursive: true });
+  const agentsDir = path6.join(root, "launchd");
+  fs5.mkdirSync(agentsDir, { recursive: true });
+  const plistPath = path6.join(agentsDir, `${label}.plist`);
+  const logOut = path6.join(root, "logs", "launchd-stdout.log");
+  const logErr = path6.join(root, "logs", "launchd-stderr.log");
+  fs5.mkdirSync(path6.join(root, "logs"), { recursive: true });
   const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -3442,7 +3671,7 @@ async function registerDarwin(ctx, runSh) {
 </dict>
 </plist>
 `;
-  fs4.writeFileSync(plistPath, plist, "utf8");
+  fs5.writeFileSync(plistPath, plist, "utf8");
   await runProcess({
     kind: "register-task",
     settings: ctx.settings,
@@ -3470,9 +3699,9 @@ async function registerLinux(ctx, runSh) {
   const begin = `${CRON_BEGIN} ${name}`;
   const end = `${CRON_END} ${name}`;
   const line = `*/30 * * * * /bin/bash ${shellQuotePosix(runSh)} >> ${shellQuotePosix(
-    path5.join(root, "logs", "cron-sync.log")
+    path6.join(root, "logs", "cron-sync.log")
   )} 2>&1`;
-  fs4.mkdirSync(path5.join(root, "logs"), { recursive: true });
+  fs5.mkdirSync(path6.join(root, "logs"), { recursive: true });
   let existing = "";
   try {
     const r = await runProcess({
@@ -3494,8 +3723,8 @@ async function registerLinux(ctx, runSh) {
 ${line}
 ${end}
 `;
-  const tmp = path5.join(root, ".zoom-mynotes-crontab.tmp");
-  fs4.writeFileSync(tmp, next, "utf8");
+  const tmp = path6.join(root, ".zoom-mynotes-crontab.tmp");
+  fs5.writeFileSync(tmp, next, "utf8");
   try {
     const r = await runProcess({
       kind: "register-task",
@@ -3510,7 +3739,7 @@ ${end}
     return r;
   } finally {
     try {
-      fs4.unlinkSync(tmp);
+      fs5.unlinkSync(tmp);
     } catch {
     }
   }
@@ -3577,201 +3806,6 @@ async function runRegisterSchedule(ctx) {
   };
 }
 
-// src/venvHealth.ts
-var fs5 = __toESM(require("fs"));
-var path6 = __toESM(require("path"));
-var nodeVenvFs = {
-  exists: (p) => {
-    try {
-      return !!p && fs5.existsSync(p);
-    } catch {
-      return false;
-    }
-  },
-  rename: (from, to) => fs5.renameSync(from, to),
-  removeDir: (p) => fs5.rmSync(p, { recursive: true, force: true })
-};
-var VenvPipError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "VenvPipError";
-  }
-};
-var PROBE_TIMEOUT_MS = 6e4;
-var ENSUREPIP_TIMEOUT_MS = 5 * 6e4;
-var VENV_TIMEOUT_MS = 5 * 6e4;
-var UPGRADE_TIMEOUT_MS = 3 * 6e4;
-function osPath(os) {
-  return os === "win32" ? path6.win32 : path6.posix;
-}
-function venvDirFor(root, os) {
-  return osPath(os).join(root, ".venv");
-}
-function venvPythonPathsFor(venvDir, os) {
-  const p = osPath(os);
-  return os === "win32" ? [p.join(venvDir, "Scripts", "python.exe")] : [p.join(venvDir, "bin", "python3"), p.join(venvDir, "bin", "python")];
-}
-function findVenvPython(venvDir, os, vfs = nodeVenvFs) {
-  for (const c of venvPythonPathsFor(venvDir, os)) {
-    if (vfs.exists(c)) return c;
-  }
-  return null;
-}
-function backupStamp(d) {
-  const z = (n, w = 2) => String(n).padStart(w, "0");
-  return `${z(d.getFullYear(), 4)}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`;
-}
-function pipFixHint(os) {
-  switch (os) {
-    case "win32":
-      return "Install Python from https://www.python.org/downloads/windows/ with the official installer (it includes pip; keep \u201Cpip\u201D ticked under Optional Features), then run Deploy again.";
-    case "darwin":
-      return "Install Python from https://www.python.org/downloads/macos/ or with `brew install python` (both include pip), then run Deploy again.";
-    case "linux":
-      return "Debian/Ubuntu: `sudo apt install python3-venv python3-pip` (for a versioned Python use e.g. python3.12-venv). Fedora/RHEL: `sudo dnf install python3-pip`. Then run Deploy again.";
-    default:
-      return "Install a Python 3.11+ build that includes pip and the venv module, then run Deploy again.";
-  }
-}
-function tail(r, max = 300) {
-  const t = (r.stderr || r.stdout || "").trim();
-  return t.length > max ? t.slice(-max) : t;
-}
-async function safeRun(run, command, args, opts) {
-  try {
-    return await run(command, args, opts);
-  } catch (e) {
-    return {
-      code: null,
-      stdout: "",
-      stderr: e instanceof Error ? e.message : String(e)
-    };
-  }
-}
-async function ensureVenvPip(o) {
-  const vfs = o.fs ?? nodeVenvFs;
-  const log = o.log ?? (() => {
-  });
-  const status = o.onStatus ?? (() => {
-  });
-  const venvDir = venvDirFor(o.root, o.os);
-  const cwd = o.root;
-  const probe = async (py) => safeRun(o.run, py, ["-m", "pip", "--version"], {
-    cwd,
-    timeoutMs: PROBE_TIMEOUT_MS
-  });
-  const existing = findVenvPython(venvDir, o.os, vfs);
-  if (existing) {
-    status("Checking pip in .venv\u2026");
-    const first = await probe(existing);
-    if (first.code === 0) {
-      return {
-        outcome: "ok",
-        venvPython: existing,
-        detail: `pip OK: ${first.stdout.trim().split(/\r?\n/)[0] ?? ""}`.trim()
-      };
-    }
-    log(`pip probe failed (${tail(first) || `exit ${first.code}`})`);
-    status("pip missing in .venv \u2014 running ensurepip\u2026");
-    const ep = await safeRun(
-      o.run,
-      existing,
-      ["-m", "ensurepip", "--upgrade"],
-      { cwd, timeoutMs: ENSUREPIP_TIMEOUT_MS }
-    );
-    if (ep.code === 0) {
-      const again = await probe(existing);
-      if (again.code === 0) {
-        const up2 = await upgradePip(o, existing, cwd);
-        return {
-          outcome: "repaired",
-          venvPython: existing,
-          detail: `Repaired existing .venv with ensurepip. ${up2}`.trim()
-        };
-      }
-      log(`pip still missing after ensurepip (${tail(again)})`);
-    } else {
-      log(`ensurepip failed (${tail(ep) || `exit ${ep.code}`})`);
-    }
-  } else {
-    log("No interpreter found in .venv; building a fresh one.");
-  }
-  status("Recreating .venv with system Python\u2026");
-  let base;
-  try {
-    base = await o.getBasePython();
-  } catch (e) {
-    throw new VenvPipError(
-      `.venv has no working pip and no base Python was found to rebuild it (${e instanceof Error ? e.message : String(e)}). ${pipFixHint(o.os)}`
-    );
-  }
-  let backupDir;
-  if (vfs.exists(venvDir)) {
-    backupDir = `${venvDir}.bak-${backupStamp((o.now ?? (() => /* @__PURE__ */ new Date()))())}`;
-    try {
-      vfs.rename(venvDir, backupDir);
-    } catch (e) {
-      throw new VenvPipError(
-        `Could not move the broken .venv aside (${e instanceof Error ? e.message : String(e)}). Close anything using ${venvDir} and run Deploy again.`
-      );
-    }
-    log(`Moved old .venv to ${backupDir}`);
-  }
-  const restore = () => {
-    try {
-      if (vfs.exists(venvDir)) vfs.removeDir(venvDir);
-      if (backupDir) vfs.rename(backupDir, venvDir);
-      return backupDir ? " The previous .venv was restored." : "";
-    } catch (e) {
-      return ` Could not restore the previous .venv from ${backupDir}: ${e instanceof Error ? e.message : String(e)}.`;
-    }
-  };
-  const created = await safeRun(o.run, base, ["-m", "venv", venvDir], {
-    cwd,
-    timeoutMs: VENV_TIMEOUT_MS
-  });
-  const newPy = created.code === 0 ? findVenvPython(venvDir, o.os, vfs) : null;
-  if (!newPy) {
-    const why = created.code === 0 ? `venv created but no interpreter found inside ${venvDir}` : `\`${base} -m venv\` failed: ${tail(created) || `exit ${created.code}`}`;
-    throw new VenvPipError(
-      `Could not rebuild .venv. ${why}. ${pipFixHint(o.os)}${restore()}`
-    );
-  }
-  let check = await probe(newPy);
-  if (check.code !== 0) {
-    status("New .venv has no pip \u2014 running ensurepip\u2026");
-    await safeRun(o.run, newPy, ["-m", "ensurepip", "--upgrade"], {
-      cwd,
-      timeoutMs: ENSUREPIP_TIMEOUT_MS
-    });
-    check = await probe(newPy);
-  }
-  if (check.code !== 0) {
-    throw new VenvPipError(
-      `A rebuilt .venv still has no pip (${tail(check) || `exit ${check.code}`}). ${pipFixHint(o.os)}${restore()}`
-    );
-  }
-  const up = await upgradePip(o, newPy, cwd);
-  return {
-    outcome: "recreated",
-    venvPython: newPy,
-    backupDir,
-    detail: `Recreated .venv with ${base}.` + (backupDir ? ` Old venv kept at ${backupDir}.` : "") + ` ${up}`
-  };
-}
-async function upgradePip(o, py, cwd) {
-  o.onStatus?.("Upgrading pip\u2026");
-  const r = await safeRun(
-    o.run,
-    py,
-    ["-m", "pip", "install", "--upgrade", "pip"],
-    { cwd, timeoutMs: UPGRADE_TIMEOUT_MS }
-  );
-  if (r.code === 0) return "pip upgraded.";
-  o.log?.(`pip self-upgrade skipped (${tail(r) || `exit ${r.code}`})`);
-  return "pip upgrade skipped (continuing).";
-}
-
 // src/deploy.ts
 function step(id, title, status = "pending", detail = "") {
   return { id, title, status, detail };
@@ -3781,7 +3815,7 @@ function initialSteps() {
     step("root", "Install Python backend"),
     step("python", "Locate or download Python"),
     step("venv", "Create .venv"),
-    step("pip", "Check pip in .venv (repair if missing)"),
+    step("pip", "Check .venv (Python 3.10+ with pip; rebuild if not)"),
     step("deps", "Install Python packages"),
     step("playwright", `Install Playwright browser (${platformLabel()})`),
     step("output", "Prepare transcripts folder"),
