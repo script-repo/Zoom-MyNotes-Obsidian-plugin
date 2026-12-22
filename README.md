@@ -43,7 +43,7 @@ Obsidian plugin ──► sync.py ──► headless browser, signed in to mynot
 
 - **The browser is still used to sign in.** Zoom sign-in usually goes through your organization's SSO (Okta, SAML), which needs a real browser and you. After that, a headless page keeps the session alive, and the sync borrows the credentials the My Notes app itself uses.
 - **The data comes from the API, not from the screen.** Earlier versions clicked through the notes list, opened each note's ⋮ menu and copied text via the clipboard. When Zoom moved and redesigned My Notes, that found nothing, couldn't tell dates, and mixed up meetings with the same title. The data API returns structured notes with permanent IDs, exact start and end times, participants, tags and per-speaker transcript lines, independent of page layout. It's also much faster (about 2 s per note).
-- **Read-only.** The sync only reads endpoints the My Notes site uses to display your own notes; it never edits, deletes or shares anything. Requests are spaced out and retried politely.
+- **Read-only by default.** The sync only reads endpoints the My Notes site uses to display your own notes; it never deletes or shares anything. The one exception is opt-in: **Generate missing summaries** has Zoom's AI add a summary to notes that only have a transcript. Requests are spaced out and retried politely.
 - **Fallback.** These are Zoom's internal, undocumented endpoints and could change. If they do, `ZOOM_LEGACY_UI=1` switches back to the old page scraper until a fix ships.
 
 Details, including the endpoints, the update and recheck rules, and the design trade-offs, are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
@@ -179,6 +179,7 @@ The only interactive step after deploy is **Zoom login** (SSO cannot be automate
 | Python path | (auto) | `.venv/Scripts/python.exe` (Windows) or `.venv/bin/python3` (macOS/Linux) |
 | Transcripts folder | `mynotes` | Vault-relative |
 | Headless sync | on | Login always opens a window |
+| Generate missing summaries | off | Has Zoom's AI summarize notes that have a transcript but no summary. Adds the summary to the note in Zoom; may use AI credits |
 | Auto-sync (minutes) | `0` (off) | While Obsidian is open; OS job covers background |
 | Background job name | `ZoomNotesSync` | Task Scheduler / LaunchAgent / cron marker |
 
@@ -194,6 +195,9 @@ Any `ZOOM_*` variable in Obsidian's environment is passed to the backend (Window
 | `ZOOM_MAX_LIST_ROWS` | `2000` | Safety ceiling on list rows scanned |
 | `ZOOM_LOAD_MORE_SELECTOR` | (built-in) | Selector for the list's load-more control, if auto-detection misses it |
 | `ZOOM_BACKFILL` | `0` | Same as `sync.py --backfill` |
+| `ZOOM_SUMMARY_MIN_WORDS` | `100` | Shortest transcript worth generating a summary for |
+| `ZOOM_MAX_SUMMARIES` | `5` (`50`) | Summaries generated per run |
+| `ZOOM_GENERATE_SUMMARY_LABEL` | `Generate summary` | Text of Zoom's button, if your Zoom isn't in English |
 | `ZOOM_NOTES_URL` | `https://mynotes.zoom.us/home` | My Notes start page |
 | `ZOOM_LEGACY_UI` | `0` | `1` = use the pre-1.8 page scraper instead of the API (the scroll/load-more variables above apply only to it) |
 

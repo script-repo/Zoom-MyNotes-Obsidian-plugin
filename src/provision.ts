@@ -77,6 +77,7 @@ function emptySettings(): ZoomSyncSettings {
     autoSyncMinutes: 0,
     headless: true,
     logTitles: false,
+    generateSummaries: false,
     taskName: "ZoomNotesSync",
     lastSyncAt: "",
     lastExitCode: null,

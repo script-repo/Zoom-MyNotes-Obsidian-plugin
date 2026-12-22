@@ -33,6 +33,7 @@ import {
   runSync,
   type RunResult,
 } from "./runner";
+import { writeLocalEnvFiles } from "./schedule";
 import { DEFAULT_SETTINGS, type ZoomSyncSettings } from "./settings";
 
 export default class ZoomMyNotesSyncPlugin extends Plugin {
@@ -357,6 +358,14 @@ class ZoomSyncSettingTab extends PluginSettingTab {
             },
           },
           {
+            name: "Generate missing summaries",
+            desc: "When a note has a transcript but no summary, have Zoom's AI write one. This adds the summary to the note in Zoom and may use AI credits.",
+            control: {
+              type: "toggle",
+              key: "generateSummaries",
+            },
+          },
+          {
             name: "Log meeting titles",
             desc: "Include titles in sync logs (off by default for privacy).",
             control: {
@@ -462,6 +471,19 @@ class ZoomSyncSettingTab extends PluginSettingTab {
       case "logTitles":
         this.plugin.settings[k] = Boolean(value);
         break;
+      case "generateSummaries":
+        this.plugin.settings.generateSummaries = Boolean(value);
+        // The OS background job reads its settings from the generated env files.
+        if (looksLikeSyncRoot(resolveSyncRoot(this.plugin.settings))) {
+          try {
+            writeLocalEnvFiles(this.plugin.settings, this.plugin.vaultPath());
+          } catch (e) {
+            new Notice(
+              `Could not update the background job: ${e instanceof Error ? e.message : String(e)}`
+            );
+          }
+        }
+        break;
       case "autoSyncMinutes": {
         const n =
           typeof value === "number" ? value : parseInt(String(value), 10);
@@ -540,6 +562,17 @@ class ZoomSyncSettingTab extends PluginSettingTab {
       .addToggle((t) =>
         t.setValue(this.plugin.settings.headless).onChange(async (v) => {
           await this.setControlValue("headless", v);
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Generate missing summaries")
+      .setDesc(
+        "When a note has a transcript but no summary, have Zoom's AI write one. This adds the summary to the note in Zoom and may use AI credits."
+      )
+      .addToggle((t) =>
+        t.setValue(this.plugin.settings.generateSummaries).onChange(async (v) => {
+          await this.setControlValue("generateSummaries", v);
         })
       );
 

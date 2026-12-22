@@ -11,6 +11,8 @@ export interface ZoomSyncSettings {
   headless: boolean;
   /** Log meeting titles (ZOOM_LOG_TITLES). */
   logTitles: boolean;
+  /** Ask Zoom's AI to summarize notes that only have a transcript (ZOOM_GENERATE_SUMMARIES). */
+  generateSummaries: boolean;
   /**
    * Background job name:
    * - Windows Task Scheduler task
@@ -33,6 +35,7 @@ export const DEFAULT_SETTINGS: ZoomSyncSettings = {
   autoSyncMinutes: 0,
   headless: true,
   logTitles: false,
+  generateSummaries: false,
   taskName: "ZoomNotesSync",
   lastSyncAt: "",
   lastExitCode: null,

@@ -42,6 +42,7 @@ const settings = {
   autoSyncMinutes: 0,
   headless: true,
   logTitles: false,
+  generateSummaries: false,
   taskName: "ZoomNotesSync",
   lastSyncAt: "",
   lastExitCode: null,
@@ -58,6 +59,11 @@ let env = buildEnv(settings, path.resolve("vault"));
 assert.equal(env.ZOOM_MAX_SCROLL_STEPS, "200");
 assert.equal(env.ZOOM_STOP_AFTER_KNOWN, "100");
 assert.equal(env.ZOOM_HEADLESS, "1");
+assert.equal(env.ZOOM_GENERATE_SUMMARIES, "0");
+assert.equal(
+  buildEnv({ ...settings, generateSummaries: true }, path.resolve("vault")).ZOOM_GENERATE_SUMMARIES,
+  "1"
+);
 assert.equal(env.ZOOM_SYNC_RUN_TOKEN, undefined);
 assert.equal(env.UNRELATED_SECRET, undefined);
 assert.equal(env.ZOOM_TRANSCRIPTS_DIR, path.join(path.resolve("vault"), "mynotes"));

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.9.0
+
+### Added
+- **Generate missing summaries** (off by default): when a note has a transcript but no summary, the sync has Zoom's AI write one. The summary is added to the note in Zoom and to the file, which is marked `summary_generated_by_sync: true`.
+
+### Fixed
+- **Notes saved empty and never filled in.** A note synced while its meeting was starting had no content yet, and later changes in Zoom were ignored during the retry backoff. Changed notes are now always re-read, and recent notes are rechecked until they have a summary and a transcript.
+- **Missing summaries.** When a note has no body, the sync now uses the meeting's AI summary if you have access to it. If the host has not shared it, the file says so.
+
+### Changed
+- Files are laid out as `## Summary` followed by `## Transcript`, with `has_summary` in the frontmatter. Existing 1.8.0 files are refreshed once.
+- "Full backfill sync" also compares existing files with Zoom and updates any that differ. A file is never replaced with one that has less in it.
+
 ## 1.8.0
 
 **The sync now reads notes from Zoom's My Notes data API instead of scraping the page.** See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it works and why.

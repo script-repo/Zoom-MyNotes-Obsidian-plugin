@@ -246,6 +246,14 @@ LOCK_STALE_MINUTES = _env_int("ZOOM_LOCK_STALE_MINUTES", 25, minimum=1, maximum=
 # Log retention and privacy.
 LOG_RETENTION_DAYS = _env_int("ZOOM_LOG_RETENTION_DAYS", 30, minimum=1, maximum=3650)
 LOG_TITLES = _env_bool("ZOOM_LOG_TITLES", False)
+
+# Ask Zoom's AI to summarize notes that have a transcript but no summary. Off by
+# default: this is the only thing the sync changes in Zoom.
+GENERATE_SUMMARIES = _env_bool("ZOOM_GENERATE_SUMMARIES", False)
+SUMMARY_MIN_WORDS = _env_int("ZOOM_SUMMARY_MIN_WORDS", 100, minimum=1, maximum=100000)
+MAX_SUMMARIES = _env_int("ZOOM_MAX_SUMMARIES", 50 if BACKFILL else 5, minimum=1, maximum=200)
+# The button's text on the note page, for Zoom accounts that aren't in English.
+GENERATE_SUMMARY_LABEL = os.environ.get("ZOOM_GENERATE_SUMMARY_LABEL", "").strip() or "Generate summary"
 APPLY_ACLS = _env_bool("ZOOM_APPLY_ACLS", True)
 # New downloads only: omit title from filename (date prefix + id only; existing untouched).
 PRIVACY_FILENAMES = _env_bool("ZOOM_PRIVACY_FILENAMES", False)
